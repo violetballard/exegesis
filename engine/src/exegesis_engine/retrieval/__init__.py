@@ -1,7 +1,10 @@
-"""Canonical FTS-first retrieval package."""
+"""Canonical retrieval package: SQLite FTS, hybrid with vector search when the index is current.
+
+The query building, policy names and payload builders live in facade; the
+keyword-argument entry points over RetrievalService live in helpers.
+"""
 
 from exegesis_engine.retrieval.facade import *  # noqa: F401,F403
-from exegesis_engine.retrieval.facade import __all__ as _FACADE_EXPORTS
 from exegesis_engine.retrieval.helpers import *  # noqa: F401,F403
 from exegesis_engine.retrieval.service import (
     RetrievalConstraints,
@@ -11,18 +14,68 @@ from exegesis_engine.retrieval.service import (
     RetrievalResult,
     RetrievalService,
 )
+from exegesis_engine.retrieval.source_backing import CompactRetrievalReplay
 
-_SERVICE_EXPORTS = [
+__all__ = [
+    "StrategyRun",
+    "RetrievalStrategy",
+    "FTSStrategy",
+    "FTS_FIRST_POLICY",
+    "ACTIVE_STRATEGY_IDS",
+    "DEFERRED_STRATEGY_IDS",
     "RetrievalConstraints",
     "RetrievalDocHit",
     "RetrievalHit",
     "RetrievalQuery",
     "RetrievalResult",
     "RetrievalService",
+    "CompactRetrievalReplay",
+    "active_strategy_ids",
+    "deferred_strategy_ids",
+    "build_retrieval_query",
+    "retrieval_policy_snapshot",
+    "primary_strategy_id",
+    "build_retrieval_downstream_payload",
+    "build_retrieval_downstream_payload_from_result",
+    "build_retrieval_citation_bundle_from_result",
+    "build_retrieval_doc_bundle_from_result",
+    "build_retrieval_excerpt_bundle_from_result",
+    "build_retrieval_context_bundle_from_result",
+    "build_retrieval_provenance_from_result",
+    "build_retrieval_source_bundle_from_result",
+    "retrieve_fts",
+    "retrieve_fts_context_bundle",
+    "retrieve_fts_citation_bundle",
+    "retrieve_fts_source_bundle",
+    "retrieve_fts_provenance_bundle",
+    "retrieve_fts_doc_bundle",
+    "retrieve_fts_excerpt_bundle",
+    "retrieve_fts_basket_promotion_bundle",
+    "retrieve_fts_basket_promotion_items",
+    "retrieve_fts_basket_item_add_kwargs",
+    "retrieve_fts_excerpt",
+    "fetch_fts_excerpt",
+    "fetch_excerpt",
+    "retrieve_fts_payload",
+    "retrieve_auto",
+    "retrieve_auto_context_bundle",
+    "retrieve_auto_citation_bundle",
+    "retrieve_auto_source_bundle",
+    "retrieve_auto_provenance_bundle",
+    "retrieve_auto_doc_bundle",
+    "retrieve_auto_excerpt_bundle",
+    "retrieve_auto_basket_promotion_bundle",
+    "retrieve_auto_basket_promotion_items",
+    "retrieve_auto_basket_item_add_kwargs",
+    "retrieve_auto_payload",
+    "retrieve_relevant_material",
+    "promote_context_to_basket",
+    "build_basket_item_add_kwargs",
+    "basket_item_add_kwargs_from_result",
+    "retrieve_relevant_material_basket_item_add_kwargs",
+    "retrieve_relevant_material_context_bundle",
+    "retrieve_relevant_material_basket_promotion_bundle",
+    "retrieve_relevant_material_source_bundle",
+    "basket_item_add_kwargs_from_promotion_bundle",
+    "RETRIEVAL_DEMO_PATH_STEPS",
 ]
-
-__all__ = [*_FACADE_EXPORTS]
-_insert_at = __all__.index("DEFERRED_STRATEGY_IDS") + 1
-for _offset, _export_name in enumerate(_SERVICE_EXPORTS):
-    if _export_name not in __all__:
-        __all__.insert(_insert_at + _offset, _export_name)

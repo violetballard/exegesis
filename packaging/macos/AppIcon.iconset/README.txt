@@ -9,11 +9,11 @@ keep the folder named "AppIcon.iconset" and run, from its parent dir:
 That produces AppIcon.icns, ready to drop into an .app bundle or an
 Xcode asset catalog.
 
-Vector sources (in /assets):
-  exegesis-mark.svg      — the glyph alone, transparent background
-  exegesis-appicon.svg   — the full 1024×1024 squircle icon
+These PNGs are the source for the packaged macOS app icon. They were extracted
+from the supplied AppIcon-Squircle.icns. The 32x32 standard slot reuses the 16x16@2x
+image, and the 16x16 standard slot is downscaled from that same image.
 
-Contents (all generated from exegesis-appicon.svg):
+Contents (dimensions in pixels):
   icon_16x16.png      16     icon_16x16@2x.png     32
   icon_32x32.png      32     icon_32x32@2x.png     64
   icon_128x128.png   128     icon_128x128@2x.png  256

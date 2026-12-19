@@ -117,13 +117,18 @@ from exegesis_shared.contracts.cards import (
     A2UISessionStore,
     PatchReviewExecutionOutcome,
     A2UI_VERSION,
+    A2UI_V1_PROTOCOL_VERSION,
     BASKET_CARD_TYPE,
+    COMPACTION_BLOCK_CARD_TYPE,
+    CONTEXT_BUDGET_CARD_TYPE,
     CONTEXT_SET_CARD_TYPE,
     DEMO_CONTEXT_ACTION_IDS,
     DEMO_CONTEXT_CARD_TYPES,
     GENERIC_CARD_TYPE,
     KNOWN_CARD_TYPES,
+    MINIMUM_V1_CAPABILITIES,
     PROPOSED_EDIT_CARD_TYPE,
+    RECOVERED_NOTEBOOK_CONTEXT_CARD_TYPE,
     REQUIRED_PRIMITIVE_BLOCKS,
     RETRIEVAL_RESULTS_CARD_TYPE,
     UNKNOWN_CARD_TYPE,
@@ -141,6 +146,7 @@ from exegesis_shared.contracts.cards import (
     materialize_action_slots,
     materialize_patch_selection_envelope,
     materialize_proposed_edit_card,
+    negotiate_capabilities,
     resolve_action_selection,
     resolve_action_from_selection_model,
     execute_card_action_from_typed_selection_with_policy_gate,
@@ -153,7 +159,9 @@ from exegesis_shared.contracts.cards import (
     validate_card_payload_size,
     validate_capabilities,
     validate_basket_card,
+    validate_compaction_block_card,
     validate_complete_patch_review_card_capabilities,
+    validate_context_budget_card,
     validate_context_set_card,
     validate_demo_context_card_capabilities,
     validate_engine_demo_path_capabilities,
@@ -162,6 +170,7 @@ from exegesis_shared.contracts.cards import (
     validate_known_card,
     validate_proposed_edit_card,
     validate_primitive_block,
+    validate_recovered_notebook_context_card,
     validate_retrieval_results_card,
     validate_unknown_card,
 )
@@ -191,27 +200,12 @@ from exegesis_shared.contracts.events import (
     validate_stream_event,
 )
 from exegesis_shared.models.engine_loop_outcome import ContextBasketOutcome, EngineLoopOutcome
-from exegesis_shared.models.patch_review_state import PatchReviewState
+from exegesis_shared.models.patch_review_state import (
+    PatchReviewState,
+    validate_patch_review_state_consistency,
+)
 from exegesis_shared.models.selection import Selection
 from exegesis_shared.types.object_types import OBJECT_TYPES, SelectionObjectType
-
-
-def validate_patch_review_state_consistency(
-    state: "PatchReviewState | dict",
-    outcome: "EngineLoopOutcome | dict",
-) -> None:
-    """Assert that a PatchReviewState and an EngineLoopOutcome reference the same patch and agree on resolution.
-
-    Module-level convenience wrapper for ``PatchReviewState.validate_consistency_with_outcome``.
-    Accepts either a typed ``PatchReviewState`` or the dict produced by
-    ``advance_patch_review_state``.  Raises ``ValueError`` on any inconsistency.
-    """
-    from exegesis_shared.models.patch_review_state import PatchReviewState
-    if isinstance(state, dict):
-        state = PatchReviewState.from_dict(state)
-    elif not isinstance(state, PatchReviewState):
-        raise TypeError("state must be a PatchReviewState or a dict")
-    state.validate_consistency_with_outcome(outcome)
 
 
 __all__ = [
@@ -225,6 +219,7 @@ __all__ = [
     "PatchReviewExecutionOutcome",
     "PatchReviewState",
     "A2UI_VERSION",
+    "A2UI_V1_PROTOCOL_VERSION",
     "A2UI_EVENT_CONTRACT_VERSION",
     "A2UI_STREAM_EVENT_TYPES",
     "ALLOWED_ACTION_IDS",
@@ -233,10 +228,14 @@ __all__ = [
     "CONTEXT_BASKET_ACTION_IDS",
     "POLICY_SENSITIVE_ACTION_IDS",
     "BASKET_CARD_TYPE",
+    "COMPACTION_BLOCK_CARD_TYPE",
+    "CONTEXT_BUDGET_CARD_TYPE",
     "CONTEXT_SET_CARD_TYPE",
     "DEMO_CONTEXT_ACTION_IDS",
     "DEMO_CONTEXT_CARD_TYPES",
     "KNOWN_CARD_TYPES",
+    "MINIMUM_V1_CAPABILITIES",
+    "RECOVERED_NOTEBOOK_CONTEXT_CARD_TYPE",
     "PATCH_DECISION_ACTION_IDS",
     "PATCH_DECISION_BY_ACTION_ID",
     "PATCH_DECISION_CONTRACT_VERSION",
@@ -325,6 +324,7 @@ __all__ = [
     "materialize_patch_decision_contract",
     "materialize_patch_preview_contract",
     "materialize_proposed_edit_card",
+    "negotiate_capabilities",
     "patch_decision_action_ref_from_selection",
     "patch_preview_action_ref_from_selection",
     "patch_review_action_ref_from_selection",
@@ -391,6 +391,8 @@ __all__ = [
     "validate_capabilities",
     "validate_complete_patch_review_capabilities",
     "validate_complete_patch_review_card_capabilities",
+    "validate_compaction_block_card",
+    "validate_context_budget_card",
     "validate_context_set_card",
     "validate_demo_context_card_capabilities",
     "validate_engine_demo_path_capabilities",
@@ -400,6 +402,7 @@ __all__ = [
     "validate_patch_review_contract",
     "validate_proposed_edit_card",
     "validate_primitive_block",
+    "validate_recovered_notebook_context_card",
     "validate_retrieval_results_card",
     "validate_unknown_card",
     "validate_engine_loop_event_sequence",

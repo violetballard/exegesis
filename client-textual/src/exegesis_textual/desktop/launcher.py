@@ -17,9 +17,17 @@ APP_NAME = "Exegesis"
 
 
 def release_child_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
-    env = dict(base or os.environ)
+    env = dict(os.environ if base is None else base)
     env.pop(LOCAL_DEVELOPER_ENV, None)
     env.pop(SYSTEM_PROMPT_OVERRIDE_ENV, None)
+    env.pop(BUNDLED_WEZTERM_ENV, None)
+    for name in (
+        "EXEGESIS_APP_SUPPORT_DIR", "EXEGESIS_TEXTUAL_SETTINGS_PATH", "EXEGESIS_TEXTUAL_PROJECTS_DIR",
+        "EXEGESIS_PROJECT_PASSWORD", "EXEGESIS_PROJECT_RECOVERY_KEY", "EXEGESIS_DEVICE_KEY_PATH",
+        "EXEGESIS_DEVICE_IDENTITY_PATH", "SQLITE_LEMBED_PATH", "SQLITE_VEC_PATH", "EXEGESIS_NOMIC_Q8_GGUF",
+        "EXEGESIS_HERMETIC_TESTS", "EXEGESIS_TRUST_STORE_TEST_DEFAULT_PASSPHRASE", "EXEGESIS_TEST_RUNNER_ACTIVE",
+    ):
+        env.pop(name, None)
     env.pop("NO_COLOR", None)
     env[RELEASE_MODE_ENV] = "1"
     env[TERMINAL_CHILD_ENV] = "1"
@@ -42,22 +50,32 @@ def _candidate_wezterm_paths(start: Path) -> list[Path]:
     return candidates
 
 
+def _resolve_wezterm_override(override: str) -> Path:
+    path = Path(override).expanduser()
+    if path.is_file() and not path.is_symlink():
+        return path
+    raise FileNotFoundError(f"Configured bundled WezTerm does not exist: {path}")
+
+
 def find_bundled_wezterm(executable: Path | None = None) -> Path:
-    override = os.environ.get(BUNDLED_WEZTERM_ENV)
-    if override:
-        path = Path(override).expanduser()
-        if path.exists():
-            return path
-        raise FileNotFoundError(f"Configured bundled WezTerm does not exist: {path}")
+    release_mode = os.environ.get(RELEASE_MODE_ENV) == "1"
+    dev_mode = os.environ.get(LOCAL_DEVELOPER_ENV) == "1" and not release_mode
+    override = os.environ.get(BUNDLED_WEZTERM_ENV) if not release_mode else None
+    if override and dev_mode:
+        return _resolve_wezterm_override(override)
 
     start = executable or Path(sys.executable).resolve()
     for candidate in _candidate_wezterm_paths(start):
-        if candidate.exists():
+        if candidate.is_file() and not candidate.is_symlink():
             return candidate
 
-    dev_fallback = shutil.which("wezterm")
-    if dev_fallback:
-        return Path(dev_fallback)
+    if override:
+        return _resolve_wezterm_override(override)
+
+    if not release_mode:
+        dev_fallback = shutil.which("wezterm")
+        if dev_fallback:
+            return Path(dev_fallback)
     raise FileNotFoundError("Bundled WezTerm runtime was not found inside Exegesis.app.")
 
 

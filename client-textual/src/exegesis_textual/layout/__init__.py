@@ -1,4 +1,4 @@
-"""Layout exports for the Textual shell scaffold."""
+"""Layout exports for the Textual Developer application."""
 
 from exegesis_textual.layout.shell import QualShellApp, SHELL_BLUEPRINT
 

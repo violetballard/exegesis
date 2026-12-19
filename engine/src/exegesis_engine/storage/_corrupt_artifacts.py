@@ -4,10 +4,13 @@ import base64
 import json
 import os
 import shutil
+import stat
 import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import BinaryIO, Callable
+from typing import BinaryIO, Callable, Literal, NamedTuple
 from uuid import uuid4
+
+from exegesis_engine.storage._regular_file_reads import read_regular_file_bytes
 
 _STRIPPED_SNAPSHOT_PATH_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
@@ -171,6 +174,48 @@ def _snapshot_file_directory_conflict(file_path: str, directory_path: str) -> bo
     return file_candidate == directory_candidate or file_candidate in directory_candidate.parents
 
 
+def _snapshot_entry_conflicts(
+    casefold_path: str,
+    *,
+    is_directory: bool,
+    file_paths: set[str],
+    directory_paths: set[str],
+) -> bool:
+    """Return ``True`` when a new casefolded entry collides with accepted ones.
+
+    This is the one ancestor/overlap rule shared by the snapshot emitter (which
+    drops the conflicting entry and keeps the rest) and the restore planner
+    (which rejects the whole payload). A directory conflicts with a file at the
+    same path or at one of its ancestors; a file conflicts with any file on the
+    same branch and with any directory at or beneath it. Directories never
+    conflict with each other. The relation is symmetric, so checking each entry
+    against the ones accepted before it finds every conflicting pair whatever
+    the entry order.
+    """
+
+    if is_directory:
+        return any(
+            _snapshot_file_directory_conflict(file_path, casefold_path) for file_path in file_paths
+        )
+    if any(_snapshot_paths_conflict(file_path, casefold_path) for file_path in file_paths):
+        return True
+    return any(
+        _snapshot_file_directory_conflict(casefold_path, directory_path)
+        for directory_path in directory_paths
+    )
+
+
+class _DirectorySnapshotPlan(NamedTuple):
+    """A validated directory snapshot, ready for filesystem execution.
+
+    ``directories`` and ``files`` are sorted by relative path, the order the
+    restore materializes them in.
+    """
+
+    directories: tuple[str, ...]
+    files: tuple[tuple[str, bytes], ...]
+
+
 def is_directory_snapshot_bytes(data: bytes) -> bool:
     return data.startswith(_DIRECTORY_SNAPSHOT_MARKER)
 
@@ -237,9 +282,11 @@ def snapshot_corrupt_artifact_bytes(path: Path) -> bytes | None:
                 except OSError:
                     continue
                 if is_dir:
-                    if any(
-                        _snapshot_file_directory_conflict(file_path, casefold_path)
-                        for file_path in file_entries
+                    if _snapshot_entry_conflicts(
+                        casefold_path,
+                        is_directory=True,
+                        file_paths=file_entries,
+                        directory_paths=directory_entries,
                     ):
                         continue
                     entries.append({"kind": "dir", "path": relative_path})
@@ -253,11 +300,11 @@ def snapshot_corrupt_artifact_bytes(path: Path) -> bytes | None:
                     continue
                 if not is_file:
                     continue
-                if any(_snapshot_paths_conflict(file_path, casefold_path) for file_path in file_entries):
-                    continue
-                if any(
-                    _snapshot_file_directory_conflict(casefold_path, directory_path)
-                    for directory_path in directory_entries
+                if _snapshot_entry_conflicts(
+                    casefold_path,
+                    is_directory=False,
+                    file_paths=file_entries,
+                    directory_paths=directory_entries,
                 ):
                     continue
                 try:
@@ -284,93 +331,137 @@ def snapshot_corrupt_artifact_bytes(path: Path) -> bytes | None:
         payload = json.dumps(entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
         return _DIRECTORY_SNAPSHOT_MARKER + payload
     try:
-        return path.read_bytes()
+        # A failed quarantine move may leave a FIFO or a raced-in special node.
+        # Open without waiting for a writer, then classify the same descriptor
+        # that supplies the snapshot bytes before reading any content.
+        return read_regular_file_bytes(path)
     except OSError:
+        # Includes ``NotRegularFileError``: a special node yields no snapshot.
         return None
 
 
-def restore_corrupt_artifact_bytes(corrupt_path: Path, data: bytes) -> bool:
-    """Restore a corrupt directory snapshot encoded by this module."""
+def _plan_directory_snapshot_restore(data: bytes) -> _DirectorySnapshotPlan | None:
+    """Validate a directory snapshot without touching the filesystem.
+
+    Returns ``None`` for anything that is not a well-formed snapshot this module
+    could have emitted: a missing marker, undecodable JSON, a malformed or unsafe
+    entry, an exact or casefolded duplicate path, or an ancestor/overlap
+    conflict. Restore must not mutate disk for such a payload.
+    """
 
     if not is_directory_snapshot_bytes(data):
-        return False
+        return None
     try:
         payload = json.loads(data[len(_DIRECTORY_SNAPSHOT_MARKER) :].decode("utf-8"))
     except Exception:
-        return False
+        return None
     if not isinstance(payload, list):
-        return False
+        return None
 
     directory_entries: list[str] = []
     file_entries: list[tuple[str, bytes]] = []
     seen_relative_paths: set[str] = set()
     seen_casefold_paths: set[str] = set()
+    # Casefolded paths accepted so far, for the shared ancestor/overlap rule.
+    # The per-entry case-alias rejection below only catches whole-path
+    # duplicates, so a file and directory (or two files) that collide only by
+    # case across a parent boundary -- e.g. file ``Logs`` and directory
+    # ``logs/inner`` -- would otherwise pass validation yet merge into a
+    # single target on a case-insensitive filesystem during restore. Checking
+    # on casefolded keys subsumes the exact-case comparison while failing
+    # closed on these cross-case collisions before any filesystem mutation.
+    casefold_directories: set[str] = set()
+    casefold_files: set[str] = set()
     for entry in payload:
         if not isinstance(entry, dict):
-            return False
+            return None
         relative_path = entry.get("path")
         kind = entry.get("kind")
         if not isinstance(relative_path, str) or not isinstance(kind, str):
-            return False
+            return None
         if not _is_safe_snapshot_relative_path(relative_path):
-            return False
+            return None
         if relative_path in seen_relative_paths:
             # Conflicting snapshot entries should fail closed before any
             # filesystem mutation happens. The snapshot format emitted by this
             # module is unique by construction, so duplicates signal malformed
             # or hostile data rather than a recoverable directory tree.
-            return False
+            return None
         seen_relative_paths.add(relative_path)
         casefold_path = _snapshot_casefold_key(relative_path)
         if casefold_path in seen_casefold_paths:
             # Case-insensitive filesystems would collapse these entries into a
             # single target. Reject the snapshot instead of letting restore
             # order decide which corrupt artifact survives.
-            return False
+            return None
         seen_casefold_paths.add(casefold_path)
         if kind == "dir":
+            if _snapshot_entry_conflicts(
+                casefold_path,
+                is_directory=True,
+                file_paths=casefold_files,
+                directory_paths=casefold_directories,
+            ):
+                return None
             directory_entries.append(relative_path)
+            casefold_directories.add(casefold_path)
             continue
         if kind != "file":
-            return False
+            return None
         content = entry.get("content")
         if not isinstance(content, str):
-            return False
+            return None
         try:
             raw_bytes = base64.b64decode(content.encode("ascii"), validate=True)
         except Exception:
-            return False
+            return None
+        if _snapshot_entry_conflicts(
+            casefold_path,
+            is_directory=False,
+            file_paths=casefold_files,
+            directory_paths=casefold_directories,
+        ):
+            return None
         file_entries.append((relative_path, raw_bytes))
+        casefold_files.add(casefold_path)
 
-    # Detect ancestor/overlap conflicts on casefolded paths. The per-entry
-    # case-alias rejection above only catches whole-path duplicates, so a file
-    # and directory (or two files) that collide only by case across a parent
-    # boundary -- e.g. directory ``Logs`` and file ``logs/data.txt`` -- would
-    # otherwise pass validation here yet merge into a single target on a
-    # case-insensitive filesystem during restore. Casefolding the conflict
-    # checks subsumes the exact-case comparison (equal paths stay equal once
-    # folded) while failing closed on these cross-case collisions before any
-    # filesystem mutation happens.
-    directory_casefold = [_snapshot_casefold_key(path) for path in directory_entries]
-    directory_casefold_set = set(directory_casefold)
-    file_paths_casefold = [
-        _snapshot_casefold_key(relative_path) for relative_path, _raw_bytes in file_entries
-    ]
-    for file_path in file_paths_casefold:
-        if file_path in directory_casefold_set:
-            return False
-        for directory_path in directory_casefold:
-            if _snapshot_file_directory_conflict(file_path, directory_path):
-                return False
-    for index, left_path in enumerate(file_paths_casefold):
-        for right_path in file_paths_casefold[index + 1 :]:
-            if _snapshot_paths_conflict(left_path, right_path):
-                return False
+    return _DirectorySnapshotPlan(
+        directories=tuple(sorted(directory_entries)),
+        files=tuple(sorted(file_entries, key=lambda item: item[0])),
+    )
 
+
+class _RestoreCleanupOutcome(NamedTuple):
+    removed: bool
+    parent_flush_raised: bool
+
+
+class _DirectoryRestoreOutcome(NamedTuple):
+    status: Literal["restored", "invalid_snapshot", "restore_failed"]
+    cleanup: _RestoreCleanupOutcome | None = None
+
+
+def restore_corrupt_artifact_bytes(corrupt_path: Path, data: bytes) -> bool:
+    """Restore a corrupt directory snapshot encoded by this module."""
+    return _restore_directory_snapshot(corrupt_path, data).status == "restored"
+
+
+def _restore_directory_snapshot(corrupt_path: Path, data: bytes) -> _DirectoryRestoreOutcome:
+    plan = _plan_directory_snapshot_restore(data)
+    if plan is None:
+        return _DirectoryRestoreOutcome("invalid_snapshot")
+    return _execute_directory_snapshot_restore(corrupt_path, plan)
+
+
+def _execute_directory_snapshot_restore(
+    corrupt_path: Path,
+    plan: _DirectorySnapshotPlan,
+) -> _DirectoryRestoreOutcome:
+    """Apply a validated snapshot and report any best-effort cleanup failure."""
     try:
         if corrupt_path.exists() or corrupt_path.is_symlink():
             _remove_path(corrupt_path)
-        corrupt_path.mkdir(parents=True, exist_ok=True)
+        corrupt_path.mkdir(mode=0o700, parents=True, exist_ok=True)
         # The pre-restore wipe above is best-effort: ``_remove_path`` swallows the
         # filesystem rejection a constrained runtime can raise. When the surviving
         # entry is a symlink to a directory, the ``exist_ok=True`` mkdir follows it
@@ -397,7 +488,7 @@ def restore_corrupt_artifact_bytes(corrupt_path: Path, data: bytes) -> bool:
         # stale/snapshot hybrid.
         if any(corrupt_path.iterdir()):
             raise OSError(f"corrupt artifact root not empty before restore: {corrupt_path!r}")
-        for relative_path in sorted(directory_entries):
+        for relative_path in plan.directories:
             restored_directory = corrupt_path / Path(relative_path)
             # Mirror the file loop below, which rejects a symlinked ancestor
             # *before* writing any content. ``mkdir(parents=True)`` follows a
@@ -409,12 +500,12 @@ def restore_corrupt_artifact_bytes(corrupt_path: Path, data: bytes) -> bool:
             # leaked directory is never cleaned up. Reject a symlinked ancestor
             # before creating anything through it.
             _reject_restored_symlink_alias(corrupt_path, restored_directory.parent)
-            restored_directory.mkdir(parents=True, exist_ok=True)
+            restored_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             # The final component can still be raced into a symlink by the mkdir
             # itself, so keep the post-mkdir check on the full restored path.
             _reject_restored_symlink_alias(corrupt_path, restored_directory)
             _fsync_parent(restored_directory)
-        for relative_path, raw_bytes in sorted(file_entries, key=lambda item: item[0]):
+        for relative_path, raw_bytes in plan.files:
             target = corrupt_path / Path(relative_path)
             # Mirror the directory loop's pre/post symlink-alias guard. A file
             # whose parent is not also carried as its own ``dir`` snapshot entry
@@ -428,7 +519,7 @@ def restore_corrupt_artifact_bytes(corrupt_path: Path, data: bytes) -> bool:
             # pre-existing alias; the post-mkdir check rejects one raced in while
             # the parent was being created, before any content is written.
             _reject_restored_symlink_alias(corrupt_path, target.parent)
-            target.parent.mkdir(parents=True, exist_ok=True)
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _reject_restored_symlink_alias(corrupt_path, target.parent)
             _write_restored_file(target, raw_bytes)
             _fsync_parent(target.parent)
@@ -437,9 +528,9 @@ def restore_corrupt_artifact_bytes(corrupt_path: Path, data: bytes) -> bool:
     except (OSError, RuntimeError):
         # Leave no partially restored tree behind when a malformed snapshot
         # collides with the filesystem layout during recovery.
-        _remove_path_and_fsync_parent(corrupt_path)
-        return False
-    return True
+        cleanup = _remove_path_and_fsync_parent(corrupt_path)
+        return _DirectoryRestoreOutcome("restore_failed", cleanup)
+    return _DirectoryRestoreOutcome("restored")
 
 
 def restore_corrupt_artifact_snapshots(
@@ -447,7 +538,7 @@ def restore_corrupt_artifact_snapshots(
     write_bytes: Callable[[Path, bytes], None],
     *,
     unlink_symlinks: bool = False,
-) -> None:
+) -> tuple[Path, ...]:
     """Re-publish corrupt-artifact snapshots captured before a recovery rollback.
 
     This is the canonical restore loop shared by the vault, basket, and
@@ -463,23 +554,42 @@ def restore_corrupt_artifact_snapshots(
     which carries its own atomic write + parent flush; plain byte payloads go
     through *write_bytes* so they share the same content-flush seam as
     canonical state instead of a raw, unflushed ``write_bytes``.
+
+    Being best-effort, the loop never raises a refused restore to the caller
+    and never retries one. It returns the corrupt paths it left unrestored
+    instead, in snapshot order and without duplicates, so a completed recovery
+    is not mistaken for proof that every forensic artifact is back: a stale
+    symlink it could not clear, a slot with no live artifact and no captured
+    bytes, a directory snapshot that failed to rehydrate, or a refused write.
+    A slot whose live forensic copy is still present counts as preserved.
     """
+
+    unrestored: list[Path] = []
+
+    def _report(corrupt_path: Path) -> None:
+        if corrupt_path not in unrestored:
+            unrestored.append(corrupt_path)
 
     for corrupt_path, _, data in snapshots:
         if unlink_symlinks and corrupt_path.is_symlink():
             try:
                 corrupt_path.unlink()
             except OSError:
-                pass
-        if data is None or corrupt_path.exists():
+                _report(corrupt_path)
+        if corrupt_path.exists():
+            continue
+        if data is None:
+            _report(corrupt_path)
             continue
         if is_directory_snapshot_bytes(data):
-            restore_corrupt_artifact_bytes(corrupt_path, data)
+            if not restore_corrupt_artifact_bytes(corrupt_path, data):
+                _report(corrupt_path)
             continue
         try:
             write_bytes(corrupt_path, data)
         except (OSError, ValueError):
-            pass
+            _report(corrupt_path)
+    return tuple(unrestored)
 
 
 def state_root_uses_symlink_alias(path: Path) -> bool:
@@ -491,10 +601,17 @@ def state_root_uses_symlink_alias(path: Path) -> bool:
     such as macOS ``/var -> /private/var`` do not reject every state root. This is
     the canonical state-root alias guard shared by the vault, session, basket, and
     context-set stores so a swapped-in symlink root is rejected identically across
-    all engine persistence floors.
+    all engine persistence floors. It is wider than the named-alias policy the
+    trust store uses (``_regular_file_reads.is_platform_root_alias``); the module
+    docstring there records why the two differ.
     """
 
-    candidate = path
+    try:
+        # Anchor relative paths without resolving aliases or collapsing "..":
+        # every traversed component must remain visible to the walk below.
+        candidate = path if path.is_absolute() else Path.cwd() / path
+    except (OSError, RuntimeError):
+        return True
     while candidate != candidate.parent:
         try:
             if candidate.is_symlink() and candidate.parent != Path(candidate.anchor):
@@ -519,7 +636,7 @@ def _reject_restored_symlink_alias(root: Path, path: Path) -> None:
             raise OSError(f"restored path uses a symlink alias: {path!r}")
 
 
-def _remove_path(path: Path) -> None:
+def _remove_path(path: Path) -> bool:
     try:
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
@@ -534,15 +651,23 @@ def _remove_path(path: Path) -> None:
         # cleanup -- and at the atomic-write rollback site it would mask the real
         # ``OSError`` being re-raised -- forcing the engine workflow loop into the
         # defensive one-off repair this storage floor exists to remove.
-        pass
+        return False
+    return True
 
 
-def _remove_path_and_fsync_parent(path: Path) -> None:
-    _remove_path(path)
+def _remove_path_and_fsync_parent(path: Path) -> _RestoreCleanupOutcome:
+    removed = _remove_path(path)
     try:
         _fsync_parent(path)
     except OSError:
-        pass
+        return _RestoreCleanupOutcome(removed=removed, parent_flush_raised=True)
+    return _RestoreCleanupOutcome(removed=removed, parent_flush_raised=False)
+
+
+def _private_corrupt_file_opener(path: str, flags: int) -> int:
+    # Recovery can carry signing keys or protected source bytes. Restrict the
+    # staged inode at creation, before content is written, regardless of umask.
+    return os.open(path, flags, 0o600)
 
 
 def _write_restored_file(path: Path, data: bytes) -> None:
@@ -582,7 +707,7 @@ def _write_restored_file(path: Path, data: bytes) -> None:
     # rollback only ever removes this write's own temp.
     tmp_path = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
     try:
-        with tmp_path.open("xb") as file:
+        with open(tmp_path, "xb", opener=_private_corrupt_file_opener) as file:
             file.write(data)
             _fsync_corrupt_handle(file)
         os.replace(tmp_path, path)
@@ -595,9 +720,9 @@ def _fsync_corrupt_handle(file: BinaryIO) -> None:
     """Flush a staged corrupt-artifact write to disk through a dedicated seam.
 
     Every sibling store routes its pre-finalize file flush through a named
-    helper (``_fsync_<store>_path`` for the temp-and-rename writers,
-    :func:`~qual.context.audit._fsync_audit_handle` for the live-handle audit
-    append) so hardening tests can patch the file flush in isolation instead of
+    helper (``_fsync_<store>_path`` for the temp-and-rename writers; the audit
+    append in :mod:`exegesis_engine.storage.audit_log` fsyncs its open descriptor
+    directly) so hardening tests can patch the file flush in isolation instead of
     clobbering the module-global ``os.fsync`` -- which intercepts every fsync in
     the writer, the staged content flush *and* each :func:`_fsync_parent`
     directory flush, not just the write under test. The corrupt-artifact writers
@@ -792,7 +917,7 @@ def _write_corrupt_bytes_atomic(path: Path, data: bytes) -> None:
     _quarantine_stale_corrupt_temp(tmp_path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tmp_path.open("xb") as file:
+        with open(tmp_path, "xb", opener=_private_corrupt_file_opener) as file:
             file.write(data)
             _fsync_corrupt_handle(file)
         final_path = path
@@ -1035,6 +1160,45 @@ def quarantine_stale_corrupt_temp_artifact(path: Path) -> None:
         quarantine_corrupt_artifact(path, corrupt_path)
 
 
+def _directory_snapshot_matches_source(path: Path, snapshot: bytes) -> bool:
+    """Require every source entry and byte before a fallback can remove the tree.
+
+    The public snapshot helper intentionally salvages only safe readable entries.
+    That partial snapshot is useful for recovery, but cannot authorize deleting
+    omitted originals. Use an explicit walk here so enumeration errors cannot
+    be silently omitted by globbing.
+    """
+    try:
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            return False
+        entries = json.loads(snapshot[len(_DIRECTORY_SNAPSHOT_MARKER) :])
+        remaining = {entry["path"]: entry for entry in entries}
+        if len(remaining) != len(entries):
+            return False
+        pending = [path]
+        while pending:
+            for source in pending.pop().iterdir():
+                entry = remaining.pop(source.relative_to(path).as_posix(), None)
+                if entry is None:
+                    return False
+                mode = source.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    if entry["kind"] != "dir":
+                        return False
+                    pending.append(source)
+                elif stat.S_ISREG(mode):
+                    if entry["kind"] != "file":
+                        return False
+                    content = snapshot_corrupt_artifact_bytes(source)
+                    if content is None or base64.b64encode(content).decode("ascii") != entry["content"]:
+                        return False
+                else:
+                    return False
+        return not remaining
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return False
+
+
 def quarantine_corrupt_artifact(path: Path, corrupt_path: Path) -> None:
     """Move *path* into *corrupt_path*, preserving directory snapshots if needed."""
 
@@ -1044,8 +1208,7 @@ def quarantine_corrupt_artifact(path: Path, corrupt_path: Path) -> None:
     if corrupt_path.exists() or corrupt_path.is_symlink():
         corrupt_path = _available_corrupt_path(corrupt_path)
         if corrupt_path.exists() or corrupt_path.is_symlink():
-            _remove_path_and_fsync_parent(path)
-            return
+            raise FileExistsError("No quarantine destination available; source was preserved")
     try:
         shutil.move(str(path), str(corrupt_path))
         _fsync_parent(corrupt_path)
@@ -1059,7 +1222,10 @@ def quarantine_corrupt_artifact(path: Path, corrupt_path: Path) -> None:
     if snapshot is not None:
         try:
             if is_directory_snapshot_bytes(snapshot):
-                if restore_corrupt_artifact_bytes(corrupt_path, snapshot):
+                if (
+                    _directory_snapshot_matches_source(path, snapshot)
+                    and restore_corrupt_artifact_bytes(corrupt_path, snapshot)
+                ):
                     _remove_path_and_fsync_parent(path)
                     return
             else:
@@ -1070,4 +1236,4 @@ def quarantine_corrupt_artifact(path: Path, corrupt_path: Path) -> None:
         except OSError:
             pass
 
-    _remove_path_and_fsync_parent(path)
+    raise OSError("Corrupt artifact could not be preserved in quarantine; source was retained")

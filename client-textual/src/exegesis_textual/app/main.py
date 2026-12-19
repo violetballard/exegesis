@@ -4,8 +4,9 @@ import argparse
 from collections.abc import Sequence
 import os
 
-from exegesis_textual.layout.shell import QualShellApp, reset_default_demo_project
-from exegesis_textual.services.projects import is_release_mode
+from exegesis_textual.layout.shell import QualShellApp
+from exegesis_textual.services.project_fixtures import reset_default_demo_project
+from exegesis_textual.services.projects import is_local_developer_mode, is_release_mode
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -30,7 +31,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.environ.setdefault("TERM", "xterm-256color")
     app = QualShellApp()
     result = app.run()
-    if result == "restart":
+    if result == "reset_stock_fixture" and is_local_developer_mode():
+        return 76
+    if result == "restart" and is_local_developer_mode():
         return 75
     return 0
 

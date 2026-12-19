@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-SHELL_CSS = """
+
+# Command bar, body and footer chrome.
+CHROME_CSS = """
     #shell-status {
         padding: 0 1;
         height: auto;
@@ -22,11 +24,9 @@ SHELL_CSS = """
     #shell-command-bar-terminal,
     #shell-command-bar-notebook {
         width: 1fr;
-        height: 1;
+        height: auto;
         min-height: 1;
-        align-vertical: middle;
         padding: 0;
-        align-horizontal: center;
     }
 
     .command-link {
@@ -58,7 +58,6 @@ SHELL_CSS = """
         height: auto;
         min-height: 1;
         padding: 0 1;
-        align-vertical: middle;
     }
 
     #shell-footer-confidentiality {
@@ -83,8 +82,30 @@ SHELL_CSS = """
         color: $text;
     }
 
+    #shell-footer-indexing {
+        width: 18;
+        min-width: 18;
+        height: 1;
+        min-height: 1;
+        margin-right: 1;
+        padding: 0 1;
+        border: none;
+        color: $text;
+    }
+    #shell-footer-indexing.index-current { background: $success; }
+    #shell-footer-indexing.index-pending { background: #ffd75f; color: #111111; }
+    #shell-footer-indexing.index-no-model { background: #ff9900; color: #111111; }
+    #shell-footer-indexing.index-no-index,
+    #shell-footer-indexing.index-error { background: $error; }
+    #shell-footer-indexing.index-checking { background: $surface; }
+    ChoiceModal.connection-test-passed .trust-dialog { border: round $success; }
+    ChoiceModal.connection-test-failed .trust-dialog { border: round $error; }
+
     #shell-footer-hints {
-        width: 1fr;
+        min-width: 0;
+        max-width: 100%;
+        overflow-x: hidden;
+        width: auto;
         height: auto;
         min-height: 1;
         align-vertical: middle;
@@ -94,6 +115,18 @@ SHELL_CSS = """
     #shell-footer-palette,
     #shell-footer-restart {
         content-align: right middle;
+    }
+
+    #shell-footer-actions {
+        width: auto;
+        max-width: 100%;
+        height: auto;
+        align: right middle;
+    }
+    #shell-footer-actions Button,
+    #shell-footer-hints Button {
+        width: auto;
+        min-width: 0;
     }
 
     .footer-link {
@@ -112,7 +145,10 @@ SHELL_CSS = """
         background: $secondary;
         color: $foreground;
     }
+"""
 
+# Project, basket and document panes.
+PANES_CSS = """
     #project-pane {
         width: 45;
         min-width: 45;
@@ -130,12 +166,10 @@ SHELL_CSS = """
 
     #project-project-actions Button {
         width: 100%;
-        height: 3;
-        min-height: 3;
         min-width: 0;
         margin-top: 1;
-        padding: 0 1;
-        content-align: center middle;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
 
     #project-project-actions Button:first-child {
@@ -176,26 +210,39 @@ SHELL_CSS = """
     }
 
     .project-action-row {
-        height: 3;
-        min-height: 3;
+        height: 1;
+        min-height: 1;
         margin-top: 1;
         align-vertical: middle;
     }
 
     .project-action-row Button {
         width: 100%;
-        height: 3;
-        min-height: 3;
-        padding: 0 1;
-        content-align: center middle;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
 
     #project-delete-action-row .trash-context-action {
         width: 1fr;
+        min-width: 0;
     }
 
-    #project-trash-delete {
+    #project-trash-restore {
         margin-right: 1;
+    }
+
+    #project-pane.tight-project-pane {
+        padding: 1 0;
+    }
+
+    #project-pane.stack-trash-actions #project-delete-action-row.trash-actions {
+        layout: vertical;
+        height: 2;
+    }
+
+    #project-pane.stack-trash-actions .trash-context-action {
+        width: 100%;
+        margin-right: 0;
     }
 
     #document-column {
@@ -209,7 +256,7 @@ SHELL_CSS = """
 
     #basket-pane {
         height: 15;
-        min-height: 12;
+        min-height: 8;
         border: round;
         margin-bottom: 0;
     }
@@ -242,7 +289,8 @@ SHELL_CSS = """
         margin-bottom: 0;
     }
 
-    #document-toolbar {
+    #document-toolbar,
+    #document-proposal-actions {
         height: 1;
         min-height: 1;
         padding: 0 1 0 1;
@@ -250,7 +298,8 @@ SHELL_CSS = """
         align-vertical: middle;
     }
 
-    #document-toolbar Button {
+    #document-toolbar Button,
+    #document-proposal-actions Button {
         height: auto;
         min-height: 1;
         min-width: 16;
@@ -269,6 +318,18 @@ SHELL_CSS = """
 
     #document-tabs {
         height: 1fr;
+    }
+
+    #document-tabs > ContentTabs,
+    #workflow-tabs > ContentTabs {
+        height: auto;
+    }
+
+    #document-tabs > ContentTabs > #tabs-scroll,
+    #workflow-tabs > ContentTabs > #tabs-scroll {
+        height: auto;
+        overflow: auto hidden;
+        scrollbar-size-horizontal: 1;
     }
 
     #document-tabs ContentTabs Underline {
@@ -332,7 +393,10 @@ SHELL_CSS = """
         height: auto;
         padding: 1 2;
     }
+"""
 
+# Notebook workflow pane, history cards and search results.
+WORKFLOW_CSS = """
     #workflow-pane {
         height: 1.4fr;
         min-height: 12;
@@ -360,14 +424,12 @@ SHELL_CSS = """
         width: 1fr;
         height: 1;
         min-height: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
         margin-left: 1;
         padding: 0 1;
         background: $surface-lighten-1;
         color: $text-muted;
-    }
-
-    #workflow-toolbar .workflow-status-spacer {
-        width: 16;
     }
 
     #workflow-header .toolbar-spacer {
@@ -386,14 +448,16 @@ SHELL_CSS = """
     #workflow-toolbar Button {
         height: auto;
         min-height: 1;
-        min-width: 12;
+        min-width: 10;
         margin-left: 1;
         padding: 0 1;
         content-align: center middle;
     }
 
     .compact-action-primary,
-    .compact-action-warning {
+    .compact-action-warning,
+    .compact-action-error,
+    .compact-action-default {
         height: 1;
         min-height: 1;
         padding: 0 1;
@@ -419,6 +483,26 @@ SHELL_CSS = """
 
     .compact-action-warning:hover {
         background: $warning;
+        color: $text;
+    }
+
+    .compact-action-error {
+        background: $error;
+        color: $text;
+    }
+
+    .compact-action-error:hover {
+        background: $error;
+        color: $text;
+    }
+
+    .compact-action-default {
+        background: $surface;
+        color: $text;
+    }
+
+    .compact-action-default:hover {
+        background: $surface-lighten-1;
         color: $text;
     }
 
@@ -464,30 +548,45 @@ SHELL_CSS = """
 
     .workflow-history {
         height: 1fr;
-        padding: 0 3 1 1;
+        padding: 0 0 1 0;
         overflow-y: auto;
+    }
+
+    .workflow-history > .workflow-history-block,
+    .workflow-history > .workflow-history-block.workflow-history-status,
+    .workflow-history > .workflow-history-block.workflow-history-status.workflow-notebook-error,
+    .workflow-history > .workflow-card,
+    .workflow-history > .workflow-promotion-card,
+    .workflow-history > .workflow-history-placeholder {
+        width: 1fr;
+        margin: 0 1 1 1;
     }
 
     .workflow-history-block {
         height: auto;
         margin-top: 0;
-        margin-right: 2;
         margin-bottom: 0;
         padding: 0 1 0 0;
     }
 
-    .workflow-history-status {
-        margin-top: 0;
+    .workflow-history-block.workflow-history-status {
+        margin-top: 1;
         margin-bottom: 1;
+        padding-right: 0;
+    }
+
+    .workflow-promotion-card {
+        margin-top: 1;
     }
 
     .workflow-card,
     .workflow-history-placeholder {
         margin-top: 1;
-        margin-right: 2;
     }
 
     .workflow-card:first-child,
+    .workflow-history-status:first-child,
+    .workflow-promotion-card:first-child,
     .workflow-history-placeholder:first-child {
         margin-top: 0;
     }
@@ -510,18 +609,70 @@ SHELL_CSS = """
         padding: 0 1 0 0;
     }
 
-    .workflow-reasoning-card {
-        width: 98%;
-        margin-top: 0;
-        margin-right: 2;
-        margin-bottom: 1;
-        padding: 0 1;
-        border-left: tall $warning;
-        background: $surface-lighten-1;
+    Markdown MarkdownBlock:last-child {
+        margin-bottom: 0;
+    }
+
+    Markdown MarkdownFence:last-child > Label {
+        padding-bottom: 0;
+    }
+
+    .workflow-history-status-content.workflow-reasoning-card {
+        border-left: thick $warning;
+    }
+
+    .workflow-history-status-content.workflow-view-suggestion-card {
+        border-left: thick $primary;
     }
 
     .workflow-reasoning-label {
         color: $warning;
+    }
+
+    .promotion-preview {
+        height: auto;
+        max-height: 16;
+        overflow-y: auto;
+    }
+
+    .promotion-preview-card {
+        height: auto;
+        border: round $primary;
+        padding: 0 1;
+        margin: 1 0 0 0;
+    }
+
+    .promotion-preview-card Static {
+        height: auto;
+    }
+
+    .promotion-preview-title {
+        text-style: bold;
+    }
+
+    .promotion-preview-actions {
+        height: auto;
+        margin-top: 1;
+        grid-size: 2;
+        grid-columns: 1fr 1fr;
+        grid-rows: 1;
+    }
+
+    PrimitiveBlocks > Markdown {
+        margin-bottom: 1;
+    }
+
+    PrimitiveBlocks > Markdown:last-child {
+        margin-bottom: 0;
+    }
+
+    .promotion-preview-actions Button {
+        width: 100%;
+        height: 1;
+        min-height: 1;
+        min-width: 0;
+        margin-right: 1;
+        padding: 0 1;
     }
 
     .workflow-reasoning-summary {
@@ -533,7 +684,7 @@ SHELL_CSS = """
     }
 
     .workflow-history-status-content {
-        width: 98%;
+        width: 100%;
         height: auto;
         min-height: 1;
         margin: 0;
@@ -547,6 +698,36 @@ SHELL_CSS = """
         height: 1;
         min-height: 1;
         align-vertical: middle;
+    }
+
+    .workflow-notebook-error {
+        width: 100%;
+        height: auto;
+        min-height: 1;
+        padding: 0 2 0 1;
+        background: $surface-lighten-1;
+        color: $text;
+        border-left: thick $error;
+    }
+
+    .workflow-history-block.workflow-history-status.workflow-notebook-error {
+        width: 1fr;
+        padding-right: 2;
+    }
+
+    .workflow-notebook-error .workflow-error-label {
+        height: 1;
+        margin: 0;
+        color: $error;
+        text-style: bold;
+    }
+
+    .workflow-notebook-error .workflow-error-body,
+    .workflow-notebook-error .workflow-card-body {
+        height: auto;
+        margin: 0;
+        padding: 0;
+        color: $text;
     }
 
     .workflow-history-loading {
@@ -565,14 +746,12 @@ SHELL_CSS = """
 
     .workflow-card {
         height: auto;
-        min-height: 6;
         border: round;
-        padding: 1 2 0 1;
+        padding: 0 2 0 1;
     }
 
     .workflow-card-title {
         text-style: bold;
-        margin-bottom: 1;
     }
 
     .workflow-card-meta {
@@ -590,14 +769,29 @@ SHELL_CSS = """
         margin-bottom: 0;
     }
 
+    .workflow-card > Static:last-child {
+        margin-bottom: 0;
+    }
+
     .workflow-search-result {
+        height: auto;
         margin-top: 1;
         padding: 0 2;
     }
 
+    .workflow-search-result-row,
+    .workflow-search-result-count,
+    .workflow-search-result-add,
+    .workflow-search-result-title,
+    .workflow-search-result-arrow,
+    .workflow-search-bulk-actions,
+    .workflow-search-bulk-actions > Button {
+        height: 1;
+        min-height: 1;
+        border: none;
+    }
+
     .workflow-search-result-row {
-        height: 3;
-        min-height: 3;
         align-vertical: middle;
     }
 
@@ -606,41 +800,47 @@ SHELL_CSS = """
         width: auto;
         min-width: 0;
         max-width: 1fr;
-        height: 3;
-        min-height: 3;
         padding: 0 1;
         margin-right: 1;
         background: #1f86dc;
         color: $text;
-        border: block #1f86dc;
         text-style: none;
         content-align: left middle;
     }
 
     .workflow-search-result-add {
-        width: 7;
-        min-width: 7;
-        max-width: 7;
+        width: auto;
         content-align: center middle;
+        background: $warning;
     }
 
-    .workflow-search-result-add:hover,
+    .workflow-search-bulk-actions {
+        margin-top: 1;
+    }
+
+    .workflow-search-bulk-actions > Button {
+        width: 1fr;
+        min-width: 0;
+        margin-right: 1;
+    }
+
     .workflow-search-result-title:hover {
         background: #1668b0;
         color: $text;
-        border: block #1668b0;
+    }
+
+    .workflow-search-result-add:hover {
+        background: $warning-darken-1;
+        color: $text;
     }
 
     .workflow-search-result-arrow {
         width: 3;
         min-width: 3;
-        height: 3;
-        min-height: 3;
         padding: 0;
         margin-right: 1;
         background: #1f86dc;
         color: $text;
-        border: block #1f86dc;
         text-style: bold;
         content-align: center middle;
     }
@@ -648,14 +848,11 @@ SHELL_CSS = """
     .workflow-search-result-arrow:hover {
         background: #1668b0;
         color: $text;
-        border: block #1668b0;
     }
 
     .workflow-search-result-count {
         width: auto;
         min-width: 4;
-        height: 3;
-        min-height: 3;
         content-align: center middle;
         margin-right: 1;
     }
@@ -675,6 +872,10 @@ SHELL_CSS = """
         min-height: 1;
     }
 
+    #action-request-input {
+        margin-bottom: 1;
+    }
+
     .workflow-history-card-actions Button {
         height: 1;
         min-height: 1;
@@ -683,11 +884,18 @@ SHELL_CSS = """
         padding: 0 1;
         content-align: center middle;
     }
+"""
 
+# Inspector pane, compact-workspace overrides and shared pane padding.
+INSPECTOR_CSS = """
     #inspector-pane {
         height: 1fr;
         border: round;
         margin-bottom: 0;
+    }
+
+    #inspector-pane:focus {
+        border: round $primary;
     }
 
     #inspector-markdown {
@@ -724,21 +932,72 @@ SHELL_CSS = """
 
     .inspector-summary-button {
         width: 1fr;
-        height: 4;
-        min-height: 4;
+        min-width: 0;
         margin-top: 1;
-        content-align: center middle;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
 
     .inspector-summary-button:first-child {
         margin-top: 0;
     }
 
+    #project-project-actions Button,
+    .project-action-row Button,
+    .inspector-summary-button {
+        height: 1;
+        min-height: 1;
+        padding: 0;
+        border: none;
+        content-align: center middle;
+    }
+
+    #project-project-actions Button.-primary,
+    #project-actions Button.-primary,
+    .inspector-summary-button.-primary {
+        border-left: outer $primary-darken-1;
+        border-right: outer $primary-darken-2;
+    }
+
+    #project-project-actions Button.-warning,
+    #project-actions Button.-warning,
+    .inspector-summary-button.-warning {
+        border-left: outer $warning-darken-1;
+        border-right: outer $warning-darken-2;
+    }
+
+    #project-project-actions Button.-error,
+    #project-actions Button.-error {
+        border-left: outer $error-darken-1;
+        border-right: outer $error-darken-2;
+    }
+
+    #inspector-document-history.wrap-history-label {
+        height: 2;
+        min-height: 2;
+        text-wrap: wrap;
+        text-overflow: fold;
+    }
+
+    .compact-workspace #inspector-pane {
+        padding: 0;
+        margin-right: 0;
+        scrollbar-gutter: stable;
+        scrollbar-size-vertical: 1;
+    }
+
+    .compact-workspace .basket-column {
+        padding: 0 1;
+    }
+
     .shell-pane {
         padding: 1 2;
         margin: 0 1 1 1;
     }
+"""
 
+# Modal dialogs.
+MODALS_CSS = """
     .modal-screen-center {
         width: 1fr;
         height: 1fr;
@@ -763,11 +1022,37 @@ SHELL_CSS = """
     #model-settings-modal {
         width: 104;
         max-width: 94%;
+        max-height: 94%;
+        overflow-y: hidden;
     }
+
+    #transcript-warning-modal {
+        width: 92;
+        max-width: 94%;
+        padding: 1 2;
+        border: round $error;
+    }
+    #transcript-warning-text { color: $error; }
+    #transcript-warning-dismiss { width: 24; }
+
+    #model-settings-fields { height: 1fr; overflow-y: auto; }
+    #model-settings-modal .model-settings-actions {
+        layout: grid;
+        grid-size: 2;
+        grid-columns: 1fr 1fr;
+        grid-rows: 3 3;
+        grid-gutter: 1;
+        height: 7;
+    }
+    #model-settings-modal .model-settings-actions Button { min-width: 0; width: 1fr; }
 
     #project-name-modal {
         width: 86;
         max-width: 94%;
+    }
+
+    #project-folder-input {
+        margin-top: 1;
     }
 
     #model-settings-status {
@@ -868,15 +1153,18 @@ SHELL_CSS = """
 
     #import-browser-modal {
         width: 98;
-        height: 34;
+        height: 44;
+        max-height: 100%;
         max-width: 96%;
-        padding: 2 2;
+        padding: 1 2;
         align: center middle;
         border: round;
     }
 
     #import-browser-path {
-        margin-bottom: 1;
+        height: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
         color: $text-muted;
     }
 
@@ -904,6 +1192,13 @@ SHELL_CSS = """
         margin-bottom: 1;
     }
 
+    #projects-directory-error {
+        display: none;
+        height: auto;
+        margin-bottom: 1;
+        color: $error;
+    }
+
     #import-browser-search {
         margin-bottom: 1;
     }
@@ -915,6 +1210,11 @@ SHELL_CSS = """
 
     #import-browser-options {
         height: 1fr;
+        margin-bottom: 1;
+    }
+
+    .import-mode-help {
+        color: $text-muted;
         margin-bottom: 1;
     }
 
@@ -957,13 +1257,17 @@ SHELL_CSS = """
         margin-bottom: 1;
     }
 
+    #project-rename-active-error {
+        color: $error;
+        margin-bottom: 1;
+    }
+
     #project-update-modal-subtitle {
         margin-bottom: 1;
     }
 
     #project-name-input,
     #project-rename-active-input,
-    #project-rename-input,
     #project-picker-options {
         margin-bottom: 1;
     }
@@ -1007,10 +1311,6 @@ SHELL_CSS = """
         width: 20;
     }
 
-    #project-name-create-confidential {
-        width: 34;
-    }
-
     #project-name-cancel {
         width: 16;
     }
@@ -1019,16 +1319,44 @@ SHELL_CSS = """
     #project-rename-active-cancel,
     #project-picker-cancel,
     #projects-directory-cancel,
-    #project-rename-cancel,
     #project-folder-cancel,
     #project-update-cancel,
     #project-duplicate-cancel,
     #duplicate-cancel-import,
-    #import-browser-cancel {
+    #import-browser-cancel,
+    #project-delete-cancel,
+    #trash-cancel {
         height: 3;
         min-height: 3;
         padding: 0 1;
         content-align: center middle;
+    }
+
+    /* The one shared Cancel style (colour, border and hover) for every Cancel control and the
+       black controls that decline or dismiss like it (Close, Skip, Continue with keyword search). */
+    #project-name-cancel,
+    #project-rename-active-cancel,
+    #project-picker-cancel,
+    #projects-directory-cancel,
+    #project-folder-cancel,
+    #project-update-cancel,
+    #project-duplicate-cancel,
+    #duplicate-cancel-import,
+    #import-browser-cancel,
+    #project-delete-cancel,
+    #trash-cancel,
+    .duplicate-modal-actions #duplicate-cancel,
+    #trust-cancel,
+    SettingsPickerModal.project-security #trust-close,
+    #chat-rename-cancel,
+    #summary-progress-cancel,
+    #model-settings-cancel,
+    #import-progress-cancel,
+    #trust-close,
+    #trust-later,
+    .duplicate-modal-cancel-actions #duplicate-cancel,
+    #duplicate-skip-all-import,
+    #import-progress-skip {
         background: $surface;
         color: $text;
         border-top: tall $surface-lighten-2;
@@ -1039,12 +1367,25 @@ SHELL_CSS = """
     #project-rename-active-cancel:hover,
     #project-picker-cancel:hover,
     #projects-directory-cancel:hover,
-    #project-rename-cancel:hover,
     #project-folder-cancel:hover,
     #project-update-cancel:hover,
     #project-duplicate-cancel:hover,
     #duplicate-cancel-import:hover,
-    #import-browser-cancel:hover {
+    #import-browser-cancel:hover,
+    #project-delete-cancel:hover,
+    #trash-cancel:hover,
+    .duplicate-modal-actions #duplicate-cancel:hover,
+    #trust-cancel:hover,
+    SettingsPickerModal.project-security #trust-close:hover,
+    #chat-rename-cancel:hover,
+    #summary-progress-cancel:hover,
+    #model-settings-cancel:hover,
+    #import-progress-cancel:hover,
+    #trust-close:hover,
+    #trust-later:hover,
+    .duplicate-modal-cancel-actions #duplicate-cancel:hover,
+    #duplicate-skip-all-import:hover,
+    #import-progress-skip:hover {
         background: $surface-lighten-1;
         color: $text;
         border-top: tall $surface-lighten-3;
@@ -1119,29 +1460,23 @@ SHELL_CSS = """
         color: $text;
     }
 
-    .duplicate-modal-actions {
-        margin-top: 1;
-        align: center middle;
-    }
-
-    .duplicate-modal-actions Button {
-        width: 17;
-        margin-right: 1;
-    }
-
+    .duplicate-modal-actions,
     .duplicate-modal-cancel-actions {
         margin-top: 1;
         align: center middle;
     }
 
-    .duplicate-modal-cancel-actions Button {
-        width: 18;
-        margin-right: 1;
+    #duplicate-rename-input {
+        margin-top: 1;
     }
 
-    #duplicate-replace-all,
-    #duplicate-skip-all-import,
-    #duplicate-cancel {
+    .duplicate-modal-actions Button,
+    .duplicate-modal-cancel-actions Button {
         width: 18;
+        margin: 0 1;
     }
     """
+
+
+# Order matters: later blocks override earlier ones at equal specificity.
+SHELL_CSS = CHROME_CSS + PANES_CSS + WORKFLOW_CSS + INSPECTOR_CSS + MODALS_CSS

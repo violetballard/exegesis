@@ -47,5 +47,9 @@ return {
     { key = 'Insert', mods = 'SHIFT', action = wezterm.action.SendKey({ key = 'v', mods = 'CTRL' }) },
     { key = 'q', mods = 'CMD', action = wezterm.action.SendKey({ key = 'q', mods = 'CTRL' }) },
     { key = 'q', mods = 'SUPER', action = wezterm.action.SendKey({ key = 'q', mods = 'CTRL' }) },
+    -- Forward the numbered Summary shortcuts as CSI u, including both modifiers.
+    { key = 'phys:1', mods = 'SHIFT|CTRL', action = wezterm.action.SendString('\x1b[49;6u') },
+    { key = 'phys:2', mods = 'SHIFT|CTRL', action = wezterm.action.SendString('\x1b[50;6u') },
+    { key = 'phys:3', mods = 'SHIFT|CTRL', action = wezterm.action.SendString('\x1b[51;6u') },
   },
 }

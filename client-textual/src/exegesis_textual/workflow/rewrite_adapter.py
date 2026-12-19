@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from uuid import uuid4
 
+from exegesis_engine.api.patch_results import ReadOnlyMetadata
+
 
 @dataclass(frozen=True)
 class DocumentSelectionLike:
@@ -11,6 +13,15 @@ class DocumentSelectionLike:
     start: int
     end: int
     selected_text: str
+
+
+@dataclass(frozen=True)
+class SavedRejectionTarget:
+    """The verified document version and text available after a rejection."""
+
+    document_id: str
+    version_id: str
+    content: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -23,6 +34,10 @@ class PatchProposalLike:
     instruction_text: str
     source_chat_slug: str
     metadata: dict[str, object] = field(default_factory=dict)
+    saved_rejection_target: SavedRejectionTarget | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "metadata", ReadOnlyMetadata(self.metadata))
 
 
 @dataclass(frozen=True)
@@ -50,11 +65,29 @@ class RewriteSessionAdapter(Protocol):
         instruction_text: str,
         source_chat_slug: str,
         proposed_text: str | None = None,
+        generation: dict[str, object] | None = None,
+        block_insert: bool = False,
     ) -> PatchProposalLike: ...
 
-    def apply_patch(self, patch_id: str) -> UpdatedDocumentLike: ...
+    def apply_patch(
+        self,
+        patch_id: str,
+        *,
+        confirm: bool | None = None,
+        source: str | None = None,
+        confirmation_source: str | None = None,
+        from_generated_card: bool = False,
+    ) -> UpdatedDocumentLike: ...
 
-    def reject_patch(self, patch_id: str) -> PatchProposalLike: ...
+    def reject_patch(
+        self,
+        patch_id: str,
+        *,
+        confirm: bool | None = None,
+        source: str | None = None,
+        confirmation_source: str | None = None,
+        from_generated_card: bool = False,
+    ) -> PatchProposalLike: ...
 
 
 class MockRewriteSessionAdapter:
@@ -86,7 +119,10 @@ class MockRewriteSessionAdapter:
         instruction_text: str,
         source_chat_slug: str,
         proposed_text: str | None = None,
+        generation: dict[str, object] | None = None,
+        block_insert: bool = False,
     ) -> PatchProposalLike:
+        # The mock produces its own text; generation details are ignored.
         selection = self._selections.get(document_id)
         if selection is None:
             raise RuntimeError("Document selection is required before revising")
@@ -104,12 +140,21 @@ class MockRewriteSessionAdapter:
             proposed_text=resolved_proposed,
             instruction_text=normalized_instruction,
             source_chat_slug=source_chat_slug,
-            metadata={"source": "mock_rewrite_adapter"},
+            metadata={"source": "mock_rewrite_adapter", **({"block_insert": True} if block_insert else {})},
         )
         self._patches[proposal.patch_id] = proposal
         return proposal
 
-    def apply_patch(self, patch_id: str) -> UpdatedDocumentLike:
+    def apply_patch(
+        self,
+        patch_id: str,
+        *,
+        confirm: bool | None = None,
+        source: str | None = None,
+        confirmation_source: str | None = None,
+        from_generated_card: bool = False,
+    ) -> UpdatedDocumentLike:
+        # The mock holds no protected state, so confirmation details are ignored.
         proposal = self._patches.pop(patch_id)
         return UpdatedDocumentLike(
             document_id=proposal.document_id,
@@ -118,7 +163,15 @@ class MockRewriteSessionAdapter:
             proposed_text=proposal.proposed_text,
         )
 
-    def reject_patch(self, patch_id: str) -> PatchProposalLike:
+    def reject_patch(
+        self,
+        patch_id: str,
+        *,
+        confirm: bool | None = None,
+        source: str | None = None,
+        confirmation_source: str | None = None,
+        from_generated_card: bool = False,
+    ) -> PatchProposalLike:
         return self._patches.pop(patch_id)
 
 
@@ -142,5 +195,6 @@ __all__ = [
     "MockRewriteSessionAdapter",
     "PatchProposalLike",
     "RewriteSessionAdapter",
+    "SavedRejectionTarget",
     "UpdatedDocumentLike",
 ]

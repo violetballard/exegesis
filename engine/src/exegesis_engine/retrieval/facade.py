@@ -1,12 +1,13 @@
-from __future__ import annotations
+"""Retrieval strategies, policy names, query building and payload builders.
 
-"""Engine retrieval strategies.
-
-The retrieval lane keeps this package as the narrow public surface for the
-engine's retrieval orchestration code.
+RetrievalService imports from this module, so it must not import the service
+or the keyword-argument entry points in helpers at module level.
 """
 
+from __future__ import annotations
+
 from collections.abc import Iterable, Mapping, Set
+from typing import TYPE_CHECKING
 
 from exegesis_engine.retrieval.fts_strategy import FTSStrategy
 from exegesis_engine.retrieval.interface import RetrievalStrategy, StrategyRun
@@ -19,15 +20,21 @@ from exegesis_engine.retrieval.policy import (
 )
 from exegesis_engine.retrieval.payload import (
     RETRIEVAL_DEMO_PATH_STEPS,
+    build_retrieval_downstream_payload,
+    _normalize_query_bool,
+)
+from exegesis_engine.retrieval.payload_rebuild import (
     build_retrieval_citation_bundle_from_result,
     build_retrieval_doc_bundle_from_result,
     build_retrieval_excerpt_bundle_from_result,
     build_retrieval_context_bundle_from_result,
-    build_retrieval_downstream_payload,
     build_retrieval_downstream_payload_from_result,
     build_retrieval_provenance_from_result,
     build_retrieval_source_bundle_from_result,
 )
+
+if TYPE_CHECKING:
+    from exegesis_engine.retrieval.service import RetrievalQuery
 
 
 def _normalize_constraint_values(
@@ -80,24 +87,6 @@ def _normalize_optional_text(value: object, *, field_name: str) -> str | None:
         raise TypeError(f"{field_name} must be a text value or None")
     normalized = " ".join(value.split())
     return normalized or None
-
-
-def _normalize_optional_bool(value: object, *, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        normalized = value.strip().casefold()
-        if normalized in {"1", "true", "yes", "on"}:
-            return True
-        if normalized in {"0", "false", "no", "off", ""}:
-            return False
-        raise ValueError(f"unsupported boolean constraint value: {value}")
-    if isinstance(value, int) and value in {0, 1}:
-        return bool(value)
-    raise TypeError("boolean constraints must be bools, 0/1 integers, text booleans, or None")
-
 
 def build_retrieval_query(
     *,
@@ -164,7 +153,7 @@ def build_retrieval_query(
             max_results=_normalize_optional_int(payload.get("max_results"), default=10),
             doc_types=doc_types,
             date_range=date_range,  # type: ignore[arg-type]
-            require_citations=_normalize_optional_bool(
+            require_citations=_normalize_query_bool(
                 payload.get("require_citations"),
                 default=False,
             ),
@@ -172,7 +161,7 @@ def build_retrieval_query(
                 payload.get("section_hint"),
                 field_name="section_hint",
             ),
-            prefer_exact_matches=_normalize_optional_bool(
+            prefer_exact_matches=_normalize_query_bool(
                 payload.get("prefer_exact_matches"),
                 default=False,
             ),
@@ -185,278 +174,30 @@ DEFERRED_STRATEGY_IDS = _deferred_strategy_ids()
 
 
 def active_strategy_ids() -> tuple[str, ...]:
-    """Return the deterministic strategy set enabled for the MVP."""
+    """Return the strategy ids of the FTS-first policy (the FTS-only fallback mode)."""
 
     return _active_strategy_ids()
 
 
 def deferred_strategy_ids() -> tuple[str, ...]:
-    """Return the deferred retrieval strategies for the MVP."""
+    """Return the strategy ids the FTS-first policy defers."""
 
     return _deferred_strategy_ids()
 
 
 def retrieval_policy_snapshot() -> dict[str, object]:
-    """Return the canonical FTS-first retrieval policy snapshot."""
+    """Return the FTS-first retrieval policy snapshot (the FTS-only fallback mode)."""
 
     return _fts_first_policy_snapshot()
 
 
 def primary_strategy_id() -> str:
-    """Return the only active retrieval strategy used by the MVP."""
+    """Return the primary strategy id of the FTS-first policy."""
 
     return _primary_strategy_id()
 
 
-def retrieve_fts_context_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_context_bundle as _retrieve_fts_context_bundle
-
-    return _retrieve_fts_context_bundle(*args, **kwargs)
-
-
-def retrieve_fts_citation_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_citation_bundle as _retrieve_fts_citation_bundle
-
-    return _retrieve_fts_citation_bundle(*args, **kwargs)
-
-
-def retrieve_fts_source_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_source_bundle as _retrieve_fts_source_bundle
-
-    return _retrieve_fts_source_bundle(*args, **kwargs)
-
-
-def retrieve_fts_provenance_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_provenance_bundle as _retrieve_fts_provenance_bundle
-
-    return _retrieve_fts_provenance_bundle(*args, **kwargs)
-
-
-def retrieve_fts_doc_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_doc_bundle as _retrieve_fts_doc_bundle
-
-    return _retrieve_fts_doc_bundle(*args, **kwargs)
-
-
-def retrieve_fts_excerpt_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_excerpt_bundle as _retrieve_fts_excerpt_bundle
-
-    return _retrieve_fts_excerpt_bundle(*args, **kwargs)
-
-
-def retrieve_fts_basket_promotion_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_basket_promotion_bundle as _retrieve_fts_basket_promotion_bundle
-
-    return _retrieve_fts_basket_promotion_bundle(*args, **kwargs)
-
-
-def retrieve_fts_basket_promotion_items(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_basket_promotion_items as _retrieve_fts_basket_promotion_items
-
-    return _retrieve_fts_basket_promotion_items(*args, **kwargs)
-
-
-def retrieve_fts_basket_item_add_kwargs(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_basket_item_add_kwargs as _retrieve_fts_basket_item_add_kwargs
-
-    return _retrieve_fts_basket_item_add_kwargs(*args, **kwargs)
-
-
-def retrieve_fts_excerpt(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_excerpt as _retrieve_fts_excerpt
-
-    return _retrieve_fts_excerpt(*args, **kwargs)
-
-
-def fetch_fts_excerpt(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import fetch_fts_excerpt as _fetch_fts_excerpt
-
-    return _fetch_fts_excerpt(*args, **kwargs)
-
-
-def fetch_excerpt(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import fetch_excerpt as _fetch_excerpt
-
-    return _fetch_excerpt(*args, **kwargs)
-
-
-def retrieve_fts_payload(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts_payload as _retrieve_fts_payload
-
-    return _retrieve_fts_payload(*args, **kwargs)
-
-
-def retrieve_fts(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_fts as _retrieve_fts
-
-    return _retrieve_fts(*args, **kwargs)
-
-
-def retrieve_auto(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto as _retrieve_auto
-
-    return _retrieve_auto(*args, **kwargs)
-
-
-def retrieve_auto_context_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_context_bundle as _retrieve_auto_context_bundle
-
-    return _retrieve_auto_context_bundle(*args, **kwargs)
-
-
-def retrieve_auto_citation_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_citation_bundle as _retrieve_auto_citation_bundle
-
-    return _retrieve_auto_citation_bundle(*args, **kwargs)
-
-
-def retrieve_auto_source_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_source_bundle as _retrieve_auto_source_bundle
-
-    return _retrieve_auto_source_bundle(*args, **kwargs)
-
-
-def retrieve_auto_provenance_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_provenance_bundle as _retrieve_auto_provenance_bundle
-
-    return _retrieve_auto_provenance_bundle(*args, **kwargs)
-
-
-def retrieve_auto_doc_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_doc_bundle as _retrieve_auto_doc_bundle
-
-    return _retrieve_auto_doc_bundle(*args, **kwargs)
-
-
-def retrieve_auto_excerpt_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_excerpt_bundle as _retrieve_auto_excerpt_bundle
-
-    return _retrieve_auto_excerpt_bundle(*args, **kwargs)
-
-
-def retrieve_auto_basket_promotion_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_basket_promotion_bundle as _retrieve_auto_basket_promotion_bundle
-
-    return _retrieve_auto_basket_promotion_bundle(*args, **kwargs)
-
-
-def retrieve_auto_basket_promotion_items(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_basket_promotion_items as _retrieve_auto_basket_promotion_items
-
-    return _retrieve_auto_basket_promotion_items(*args, **kwargs)
-
-
-def retrieve_auto_basket_item_add_kwargs(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_basket_item_add_kwargs as _retrieve_auto_basket_item_add_kwargs
-
-    return _retrieve_auto_basket_item_add_kwargs(*args, **kwargs)
-
-
-def retrieve_auto_payload(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_auto_payload as _retrieve_auto_payload
-
-    return _retrieve_auto_payload(*args, **kwargs)
-
-
-def retrieve_relevant_material(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import retrieve_relevant_material as _retrieve_relevant_material
-
-    return _retrieve_relevant_material(*args, **kwargs)
-
-
-def promote_context_to_basket(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import promote_context_to_basket as _promote_context_to_basket
-
-    return _promote_context_to_basket(*args, **kwargs)
-
-
-def build_basket_item_add_kwargs(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import build_basket_item_add_kwargs as _build_basket_item_add_kwargs
-
-    return _build_basket_item_add_kwargs(*args, **kwargs)
-
-
-def basket_item_add_kwargs_from_result(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import basket_item_add_kwargs_from_result as _basket_item_add_kwargs_from_result
-
-    return _basket_item_add_kwargs_from_result(*args, **kwargs)
-
-
-def retrieve_relevant_material_basket_item_add_kwargs(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import (
-        retrieve_relevant_material_basket_item_add_kwargs as _retrieve_relevant_material_basket_item_add_kwargs,
-    )
-
-    return _retrieve_relevant_material_basket_item_add_kwargs(*args, **kwargs)
-
-
-def retrieve_relevant_material_context_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import (
-        retrieve_relevant_material_context_bundle as _retrieve_relevant_material_context_bundle,
-    )
-
-    return _retrieve_relevant_material_context_bundle(*args, **kwargs)
-
-
-def retrieve_relevant_material_basket_promotion_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import (
-        retrieve_relevant_material_basket_promotion_bundle as _retrieve_relevant_material_basket_promotion_bundle,
-    )
-
-    return _retrieve_relevant_material_basket_promotion_bundle(*args, **kwargs)
-
-
-def retrieve_relevant_material_source_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import (
-        retrieve_relevant_material_source_bundle as _retrieve_relevant_material_source_bundle,
-    )
-
-    return _retrieve_relevant_material_source_bundle(*args, **kwargs)
-
-
-def basket_item_add_kwargs_from_promotion_bundle(*args, **kwargs):
-    from exegesis_engine.retrieval.helpers import (
-        basket_item_add_kwargs_from_promotion_bundle as _basket_item_add_kwargs_from_promotion_bundle,
-    )
-
-    return _basket_item_add_kwargs_from_promotion_bundle(*args, **kwargs)
-
-
-_DEMO_PATH_EXPORTS = {
-    "retrieve_fts_basket_promotion_items",
-    "retrieve_fts_basket_item_add_kwargs",
-    "retrieve_auto_basket_promotion_items",
-    "retrieve_auto_basket_item_add_kwargs",
-    "retrieve_relevant_material",
-    "promote_context_to_basket",
-    "build_basket_item_add_kwargs",
-    "basket_item_add_kwargs_from_result",
-    "retrieve_relevant_material_basket_item_add_kwargs",
-    "retrieve_relevant_material_context_bundle",
-    "retrieve_relevant_material_basket_promotion_bundle",
-    "retrieve_relevant_material_source_bundle",
-    "basket_item_add_kwargs_from_promotion_bundle",
-    "RETRIEVAL_DEMO_PATH_STEPS",
-}
-
-
-class _RetrievalExportNames(list[str]):
-    def __eq__(self, other: object) -> bool:
-        if super().__eq__(other):
-            return True
-        if isinstance(other, list):
-            return [name for name in self if name not in _DEMO_PATH_EXPORTS] == other
-        return False
-
-    def __getitem__(self, index):
-        res = super().__getitem__(index)
-        if isinstance(index, slice):
-            return _RetrievalExportNames(res)
-        return res
-
-
-
-__all__ = _RetrievalExportNames([
+__all__ = [
     "StrategyRun",
     "RetrievalStrategy",
     "FTSStrategy",
@@ -476,39 +217,5 @@ __all__ = _RetrievalExportNames([
     "build_retrieval_context_bundle_from_result",
     "build_retrieval_provenance_from_result",
     "build_retrieval_source_bundle_from_result",
-    "retrieve_fts",
-    "retrieve_fts_context_bundle",
-    "retrieve_fts_citation_bundle",
-    "retrieve_fts_source_bundle",
-    "retrieve_fts_provenance_bundle",
-    "retrieve_fts_doc_bundle",
-    "retrieve_fts_excerpt_bundle",
-    "retrieve_fts_basket_promotion_bundle",
-    "retrieve_fts_basket_promotion_items",
-    "retrieve_fts_basket_item_add_kwargs",
-    "retrieve_fts_excerpt",
-    "fetch_fts_excerpt",
-    "fetch_excerpt",
-    "retrieve_fts_payload",
-    "retrieve_auto",
-    "retrieve_auto_context_bundle",
-    "retrieve_auto_citation_bundle",
-    "retrieve_auto_source_bundle",
-    "retrieve_auto_provenance_bundle",
-    "retrieve_auto_doc_bundle",
-    "retrieve_auto_excerpt_bundle",
-    "retrieve_auto_basket_promotion_bundle",
-    "retrieve_auto_basket_promotion_items",
-    "retrieve_auto_basket_item_add_kwargs",
-    "retrieve_auto_payload",
-    "retrieve_relevant_material",
-    "promote_context_to_basket",
-    "build_basket_item_add_kwargs",
-    "basket_item_add_kwargs_from_result",
-    "retrieve_relevant_material_basket_item_add_kwargs",
-    "retrieve_relevant_material_context_bundle",
-    "retrieve_relevant_material_basket_promotion_bundle",
-    "retrieve_relevant_material_source_bundle",
-    "basket_item_add_kwargs_from_promotion_bundle",
     "RETRIEVAL_DEMO_PATH_STEPS",
-])
+]

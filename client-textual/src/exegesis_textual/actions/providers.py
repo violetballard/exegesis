@@ -4,61 +4,19 @@ import json
 from copy import deepcopy
 from typing import Any
 
-from exegesis_textual.actions.registry import ProviderToolSpec, ToolCallRequest
+from exegesis_shared.contracts.provider_tool_serializers import (
+    claude_tools_from_specs,
+    google_tools_from_specs,
+    mistral_tools_from_specs,
+    openai_tools_from_specs,
+)
+from exegesis_textual.actions.registry import ToolCallRequest
 
 
-def mistral_tools_from_specs(specs: tuple[ProviderToolSpec, ...] | list[ProviderToolSpec]) -> list[dict[str, Any]]:
-    return [_openai_compatible_tool(spec) for spec in specs]
-
-
-def openai_tools_from_specs(specs: tuple[ProviderToolSpec, ...] | list[ProviderToolSpec]) -> list[dict[str, Any]]:
-    return [_openai_compatible_tool(spec) for spec in specs]
-
-
-def claude_tools_from_specs(specs: tuple[ProviderToolSpec, ...] | list[ProviderToolSpec]) -> list[dict[str, Any]]:
-    return [
-        {
-            "name": spec.name,
-            "description": spec.description,
-            "input_schema": deepcopy(spec.parameters),
-        }
-        for spec in specs
-    ]
-
-
-def google_tools_from_specs(specs: tuple[ProviderToolSpec, ...] | list[ProviderToolSpec]) -> list[dict[str, Any]]:
-    declarations = [
-        {
-            "name": spec.name,
-            "description": spec.description,
-            "parameters": _google_schema(deepcopy(spec.parameters)),
-        }
-        for spec in specs
-    ]
-    return [{"function_declarations": declarations}] if declarations else []
-
-
-def _openai_compatible_tool(spec: ProviderToolSpec) -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": spec.name,
-            "description": spec.description,
-            "parameters": deepcopy(spec.parameters),
-        },
-    }
-
-
-def _google_schema(schema: object) -> object:
-    if isinstance(schema, dict):
-        return {
-            key: _google_schema(value)
-            for key, value in schema.items()
-            if key not in {"additionalProperties", "$schema", "unevaluatedProperties"}
-        }
-    if isinstance(schema, list):
-        return [_google_schema(item) for item in schema]
-    return schema
+class InvalidToolArguments(ValueError):
+    """A fixed public error; never embed rejected arguments in exception text."""
+    def __init__(self) -> None:
+        super().__init__("Exegesis could not read the requested action. Please try again.")
 
 
 def parse_tool_arguments(raw: object) -> dict[str, Any]:
@@ -70,16 +28,20 @@ def parse_tool_arguments(raw: object) -> dict[str, Any]:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError:
-            return {"_raw": raw}
-        return dict(payload) if isinstance(payload, dict) else {"value": payload}
+            raise InvalidToolArguments() from None
+        if not isinstance(payload, dict):
+            raise InvalidToolArguments()
+        return dict(payload)
     model_dump = getattr(raw, "model_dump", None)
     if callable(model_dump):
         try:
             payload = model_dump(exclude_none=True)
         except TypeError:
             payload = model_dump()
-        return dict(payload) if isinstance(payload, dict) else {"value": payload}
-    return {"value": str(raw)}
+        if not isinstance(payload, dict):
+            raise InvalidToolArguments()
+        return dict(payload)
+    raise InvalidToolArguments()
 
 
 def tool_call_request_from_mistral(raw_call: object) -> ToolCallRequest | None:
@@ -90,7 +52,7 @@ def tool_call_request_from_mistral(raw_call: object) -> ToolCallRequest | None:
         name = function.get("name") if isinstance(function, dict) else None
         arguments = function.get("arguments") if isinstance(function, dict) else None
         call_id = raw_call.get("id")
-        if isinstance(name, str) and name:
+        if isinstance(name, str) and name.strip():
             return ToolCallRequest(
                 provider="mistral",
                 tool_name=name,
@@ -103,7 +65,7 @@ def tool_call_request_from_mistral(raw_call: object) -> ToolCallRequest | None:
     name = getattr(function, "name", None) if function is not None else None
     arguments = getattr(function, "arguments", None) if function is not None else None
     call_id = getattr(raw_call, "id", None)
-    if isinstance(name, str) and name:
+    if isinstance(name, str) and name.strip():
         return ToolCallRequest(
             provider="mistral",
             tool_name=name,
@@ -130,7 +92,7 @@ def tool_call_request_from_openai(raw_call: object) -> ToolCallRequest | None:
         name = name or function.get("name")
         arguments = arguments if arguments is not None else function.get("arguments")
     call_id = payload.get("call_id") or payload.get("id")
-    if isinstance(name, str) and name:
+    if isinstance(name, str) and name.strip():
         return ToolCallRequest(
             provider="openai",
             tool_name=name,
@@ -152,7 +114,7 @@ def tool_call_request_from_claude(raw_call: object) -> ToolCallRequest | None:
     name = payload.get("name")
     arguments = payload.get("input")
     call_id = payload.get("id")
-    if isinstance(name, str) and name:
+    if isinstance(name, str) and name.strip():
         return ToolCallRequest(
             provider="claude",
             tool_name=name,
@@ -173,9 +135,9 @@ def tool_call_request_from_google(raw_call: object) -> ToolCallRequest | None:
     if not isinstance(function_call, dict):
         return None
     name = function_call.get("name")
-    arguments = function_call.get("args") or function_call.get("arguments")
-    call_id = function_call.get("id") or payload.get("id")
-    if isinstance(name, str) and name:
+    arguments = function_call.get("args") if "args" in function_call else function_call.get("arguments")
+    call_id = function_call.get("call_id") or function_call.get("id") or payload.get("id")
+    if isinstance(name, str) and name.strip():
         return ToolCallRequest(
             provider="google",
             tool_name=name,
@@ -205,6 +167,7 @@ def _dump_raw_call(raw_call: object) -> object:
 
 
 __all__ = [
+    "InvalidToolArguments",
     "claude_tools_from_specs",
     "google_tools_from_specs",
     "mistral_tools_from_specs",

@@ -1,1 +1,1 @@
-"""Reserved staged-migration package boundary for Exegesis engine modules."""
+"""Engine services: model client, policy gate, A2UI surface lifecycle and tools."""

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from pathlib import Path
 import shutil
 
-from exegesis_textual.panes.document_pane import DOCUMENT_FIXTURES, load_document_fixture_content
-from exegesis_textual.panes.project_pane import PROJECT_NAME, ProjectEntry
+from exegesis_textual.panes.document_pane import DEFAULT_DOCUMENT_FIXTURES, load_document_fixture_content
+from exegesis_textual.panes.project_entries import PROJECT_NAME, ProjectEntry
 from exegesis_textual.services.projects import safe_project_dir_name, textual_projects_dir
 
 DEFAULT_PROJECT_NAMES = (
@@ -12,7 +11,6 @@ DEFAULT_PROJECT_NAMES = (
     "Field Notes Project",
     "Archive Review Project",
 )
-PROJECT_MANIFEST_PATH = Path(".exegesis") / "project.json"
 DEFAULT_EMPTY_PROJECT_NAME = "Untitled Project"
 DEFAULT_PROJECT_DOCUMENT_IDS = {
     "current-draft": "drafts/current_draft.md",
@@ -49,7 +47,7 @@ NEW_PROJECT_CURRENT_DRAFT_ENTRY = ProjectEntry(
     "current-draft",
     "Drafts",
     "current_draft.md",
-    "drafts/current_draft.md",
+    "current_draft.md",
     "Your main writing draft for this project.",
     (
         "Start writing here.",
@@ -71,7 +69,7 @@ def default_project_fixture_content(slug: str) -> str:
     source_name = DEFAULT_PROJECT_FIXTURE_SOURCES.get(slug)
     if source_name is not None:
         return load_document_fixture_content(source_name)
-    fixture = DOCUMENT_FIXTURES.get(slug)
+    fixture = DEFAULT_DOCUMENT_FIXTURES.get(slug)
     return fixture.content if fixture is not None else ""
 
 

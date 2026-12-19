@@ -1,10 +1,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
-if TYPE_CHECKING:
-    from exegesis_shared.models.engine_loop_outcome import EngineLoopOutcome
+from exegesis_shared.models.engine_loop_outcome import (
+    EngineLoopOutcome,
+    validate_engine_loop_outcome,
+)
+
+# Patch-review controls, their action ids, and which ones require a completed
+# preview. The shared contracts (PATCH_REVIEW_REQUIRED_PARTS, _ACTION_TO_CONTROL,
+# PATCH_REVIEW_EXECUTION_PRECONDITIONS) must agree with these.
+_CONTROLS: tuple[str, ...] = ("preview", "apply", "reject")
+_ACTION_ID_TO_CONTROL: dict[str, str] = {
+    "preview_patch": "preview",
+    "apply_patch": "apply",
+    "reject_patch": "reject",
+}
+_CONTROLS_REQUIRING_PREVIEW: frozenset[str] = frozenset({"apply", "reject"})
 
 
 @dataclass(frozen=True)
@@ -195,23 +208,42 @@ class PatchReviewState:
     def advance(self, control: str) -> "PatchReviewState":
         """Return a new PatchReviewState after executing *control* from this state.
 
-        Delegates to ``advance_patch_review_state_typed`` so the engine loop
-        can transition state without a separate import::
+        This is the patch-review transition; ``advance_patch_review_state`` and
+        ``advance_patch_review_state_typed`` adapt it for dict and typed callers::
 
             state = state.advance("preview")
             state = state.advance("apply")
 
-        Raises ``ValueError`` for unknown controls or a mismatched patch_id.
+        Accepts a control ("preview", "apply", "reject") or its action id.
+        Raises ``TypeError`` when *control* is not a string and ``ValueError``
+        for unknown controls.
         Raises ``PermissionError`` when the transition is not allowed (e.g. apply
         before preview, or any control after the review is already resolved).
         """
-        # Deferred to avoid circular import: models ← contracts.actions ← models.
-        from exegesis_shared.contracts.actions import advance_patch_review_state_typed
-
-        return advance_patch_review_state_typed(
+        if not isinstance(control, str):
+            raise TypeError("control must be a string")
+        normalized_control = control.strip().lower()
+        normalized_control = _ACTION_ID_TO_CONTROL.get(normalized_control, normalized_control)
+        if normalized_control not in _CONTROLS:
+            raise ValueError(
+                f"Unknown patch review control {control!r}; "
+                "expected 'preview', 'apply', or 'reject'"
+            )
+        if self.resolved:
+            resolved_as = self.resolved_as or "unknown"
+            raise PermissionError(
+                f"Patch review already resolved as {resolved_as!r}; "
+                f"cannot execute {normalized_control!r}"
+            )
+        if normalized_control == "preview":
+            return PatchReviewState(patch_id=self.patch_id, previewed=True)
+        if normalized_control in _CONTROLS_REQUIRING_PREVIEW and not self.previewed:
+            raise PermissionError("Patch review decision requires preview")
+        return PatchReviewState(
             patch_id=self.patch_id,
-            control=control,
-            current_state=self,
+            previewed=True,
+            resolved=True,
+            resolved_as=normalized_control,
         )
 
     def can_advance(self, control: str) -> bool:
@@ -226,12 +258,7 @@ class PatchReviewState:
             cleaned = str(control).strip().lower()
         except (ValueError, TypeError):
             return False
-        _action_to_control = {
-            "preview_patch": "preview",
-            "apply_patch": "apply",
-            "reject_patch": "reject",
-        }
-        cleaned = _action_to_control.get(cleaned, cleaned)
+        cleaned = _ACTION_ID_TO_CONTROL.get(cleaned, cleaned)
         return cleaned in self.available_controls()
 
     @classmethod
@@ -249,7 +276,6 @@ class PatchReviewState:
         """
         if not isinstance(outcome, dict):
             raise ValueError("outcome must be an EngineLoopOutcome dict")
-        from exegesis_shared.contracts.events import validate_engine_loop_outcome
         validate_engine_loop_outcome(outcome)
         patch_id = outcome.get("patch_id")
         if patch_id is None:
@@ -285,13 +311,12 @@ class PatchReviewState:
 
         Expected pairings:
         - ``patch_outcome=None``        → state may be pending or previewed
-        - ``patch_outcome="previewed"`` → state.previewed must be True
+        - ``patch_outcome="previewed"`` → state.previewed must be True and state.resolved False
         - ``patch_outcome="applied"``   → state.resolved must be True, resolved_as="apply"
         - ``patch_outcome="rejected"``  → state.resolved must be True, resolved_as="reject"
         """
         if not isinstance(outcome, dict):
             raise ValueError("outcome must be an EngineLoopOutcome dict")
-        from exegesis_shared.contracts.events import validate_engine_loop_outcome
         validate_engine_loop_outcome(outcome)
         outcome_patch_id = outcome.get("patch_id")
         if outcome_patch_id is None:
@@ -324,7 +349,9 @@ class PatchReviewState:
         elif patch_outcome == "previewed":
             if expected_outcome != "previewed":
                 raise ValueError(
-                    f"EngineLoopOutcome.patch_outcome is 'previewed' but PatchReviewState.previewed is False"
+                    f"EngineLoopOutcome.patch_outcome is 'previewed' but PatchReviewState is not "
+                    f"previewed and unresolved (previewed={self.previewed}, resolved={self.resolved}, "
+                    f"resolved_as={self.resolved_as!r})"
                 )
         elif patch_outcome is None:
             if expected_outcome is not None and self.resolved:
@@ -336,3 +363,20 @@ class PatchReviewState:
             raise ValueError(
                 f"EngineLoopOutcome.patch_outcome {patch_outcome!r} is not a recognised value"
             )
+
+
+def validate_patch_review_state_consistency(
+    state: "PatchReviewState | dict[str, Any]",
+    outcome: "EngineLoopOutcome | dict[str, Any]",
+) -> None:
+    """Assert that a PatchReviewState and an EngineLoopOutcome reference the same patch and agree on resolution.
+
+    Module-level convenience wrapper for ``PatchReviewState.validate_consistency_with_outcome``.
+    Accepts either a typed ``PatchReviewState`` or the dict produced by
+    ``advance_patch_review_state``.  Raises ``ValueError`` on any inconsistency.
+    """
+    if isinstance(state, dict):
+        state = PatchReviewState.from_dict(state)
+    elif not isinstance(state, PatchReviewState):
+        raise TypeError("state must be a PatchReviewState or a dict")
+    state.validate_consistency_with_outcome(outcome)

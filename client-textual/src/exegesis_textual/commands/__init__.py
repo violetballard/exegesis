@@ -1,4 +1,4 @@
-"""Command metadata for the Textual shell scaffold."""
+"""Command palette metadata for the Exegesis Textual client."""
 
 from exegesis_textual.commands.palette import PaletteCommand, default_palette_commands
 

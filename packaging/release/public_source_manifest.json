@@ -5,25 +5,18 @@
     "client-textual/tests",
     "engine/src",
     "shared/src",
-    "exegesis_textual",
-    "exegesis_engine",
-    "exegesis_shared",
     "scripts/release",
+    "scripts/build_sqlite_lembed_metal.sh",
     "packaging/macos/AppIcon.iconset",
     "packaging/release/public_source_manifest.json",
-    "packaging/public/.mailmap",
-    "packaging/public/README.md",
-    "packaging/public/CONTRIBUTORS.md",
-    "packaging/public/RELEASE_NOTES.md",
+    "packaging/release/runtime-constraints.txt",
+    ".mailmap",
+    "README.md",
+    "CONTRIBUTORS.md",
+    "RELEASE_NOTES.md",
     "pyproject.toml",
     "LICENSE.md"
   ],
-  "root_file_mappings": {
-    "packaging/public/.mailmap": ".mailmap",
-    "packaging/public/README.md": "README.md",
-    "packaging/public/CONTRIBUTORS.md": "CONTRIBUTORS.md",
-    "packaging/public/RELEASE_NOTES.md": "RELEASE_NOTES.md"
-  },
   "exclude_names": [
     ".DS_Store",
     "__pycache__",
@@ -32,12 +25,14 @@
     ".ruff_cache",
     "build",
     "dist",
+    "runtime",
     "vendor"
   ],
   "deny_fragments": [
     ".codex",
     ".agents",
     "packet_garden",
+    "infra",
     "milestone",
     "roadmap",
     "THREAD_OWNERSHIP",
@@ -45,7 +40,8 @@
     "INTEGRATION",
     "PIPELINE_RUNBOOK",
     "REMOTE_MONITORING",
-    "runtime",
+    "release-reviews",
+    "scripts/review",
     "logs",
     "cache"
   ]

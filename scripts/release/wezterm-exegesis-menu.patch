@@ -1,0 +1,235 @@
+diff --git a/deps/freetype/build.rs b/deps/freetype/build.rs
+index b4a8407..39bfff0 100644
+--- a/deps/freetype/build.rs
++++ b/deps/freetype/build.rs
+@@ -40,6 +40,11 @@ fn zlib() {
+     cfg.define("HAVE_STDINT_H", None);
+     cfg.define("HAVE_STDDEF_H", None);
+     let target = env::var("TARGET").unwrap();
++    if target.contains("apple-darwin") {
++        // The current Apple clang predefines TARGET_OS_MAC; old zlib uses
++        // it to select a classic Mac OS fdopen shim, not the Darwin path.
++        cfg.flag("-UTARGET_OS_MAC");
++    }
+     if !target.contains("windows") {
+         cfg.define("_LARGEFILE64_SOURCE", Some("1"));
+     }
+@@ -93,6 +98,10 @@ fn libpng() {
+     cfg.define("HAVE_STDINT_H", None);
+     cfg.define("HAVE_STDDEF_H", None);
+     let target = env::var("TARGET").unwrap();
++    if target.contains("apple-darwin") {
++        // Keep the classic Mac OS fp.h branch disabled in old libpng too.
++        cfg.flag("-UTARGET_OS_MAC");
++    }
+     if !target.contains("windows") {
+         cfg.define("_LARGEFILE64_SOURCE", Some("1"));
+     }
+diff --git a/wezterm-gui/src/commands.rs b/wezterm-gui/src/commands.rs
+index 321925e..e46bcc4 100644
+--- a/wezterm-gui/src/commands.rs
++++ b/wezterm-gui/src/commands.rs
+@@ -416,10 +416,44 @@ impl CommandDef {
+         };
+
+         let mut commands = Self::actions_for_palette_and_menubar(config);
+-        commands.retain(|cmd| !cmd.menubar.is_empty());
++        commands.retain(|cmd| matches!(
++            (&cmd.action, cmd.menubar.first().copied()),
++            (HideApplication | QuitApplication, Some("WezTerm"))
++                | (
++                    CopyTo(ClipboardCopyDestination::Clipboard)
++                    | PasteFrom(ClipboardPasteSource::Clipboard)
++                    | CharSelect(_),
++                    Some("Edit")
++                )
++                | (ToggleFullScreen | DecreaseFontSize | IncreaseFontSize | ResetFontSize, Some("View"))
++                | (Hide, Some("Window"))
++        ));
++        let send_control_key = |key: char| SendKey(config::KeyNoAction {
++            key: DeferredKeyCode::KeyCode(KeyCode::Char(key)),
++            mods: Modifiers::CTRL,
++        });
++        for cmd in &mut commands {
++            if cmd.menubar[0] == "WezTerm" {
++                cmd.menubar = &["Exegesis"];
++            }
++            let (label, description, key) = match &cmd.action {
++                // Use the Textual save-and-exit route, not terminal termination.
++                QuitApplication => ("Quit Exegesis", "Save and quit Exegesis", Some('q')),
++                HideApplication => ("Hide Exegesis", "Hide the Exegesis window", None),
++                CopyTo(_) => ("Copy", "Copy selected text", Some('c')),
++                PasteFrom(_) => ("Paste", "Paste from the clipboard", Some('v')),
++                CharSelect(_) => ("Emoji Picker", "Choose an emoji or symbol", None),
++                _ => continue,
++            };
++            cmd.brief = label.into();
++            cmd.doc = description.into();
++            if let Some(key) = key {
++                cmd.action = send_control_key(key);
++            }
++        }
+
+         // Prefer to put the menus in this order
+-        let mut order: Vec<&'static str> = vec!["WezTerm", "Shell", "Edit", "View", "Window"];
++        let mut order: Vec<&'static str> = vec!["Exegesis", "Edit", "View", "Window"];
+         // Add any other menus on the end
+         for cmd in &commands {
+             if !order.contains(&cmd.menubar[0]) {
+@@ -439,21 +473,14 @@ impl CommandDef {
+                         // macOS will insert stuff at the top and bottom, so we add
+                         // a separator to tidy things up a bit
+                         menu.add_item(&MenuItem::new_separator());
+-                    } else if cmd.menubar[0] == "WezTerm" {
++                    } else if cmd.menubar[0] == "Exegesis" {
+                         menu.assign_as_app_menu();
+
+                         let about_item = MenuItem::new_with(
+-                            &format!("WezTerm {}", config::wezterm_version()),
+-                            Some(wezterm_perform_key_assignment_sel),
++                            "About Exegesis",
++                            Some(sel!(orderFrontStandardAboutPanel:)),
+                             "",
+                         );
+-                        about_item.set_tool_tip("Click to copy version number");
+-                        about_item.set_represented_item(RepresentedItem::KeyAssignment(
+-                            KeyAssignment::CopyTextTo {
+-                                text: config::wezterm_version().to_string(),
+-                                destination: ClipboardCopyDestination::ClipboardAndPrimarySelection,
+-                            },
+-                        ));
+
+                         menu.add_item(&about_item);
+                         menu.add_item(&MenuItem::new_separator());
+diff --git a/wezterm-gui/src/frontend.rs b/wezterm-gui/src/frontend.rs
+index bfbe1a7..2d4d032 100644
+--- a/wezterm-gui/src/frontend.rs
++++ b/wezterm-gui/src/frontend.rs
+@@ -288,10 +288,21 @@ impl GuiFrontEnd {
+
+                 match action {
+                     KeyAssignment::QuitApplication => {
+-                        // If we get here, there are no windows that could have received
+-                        // the QuitApplication command, therefore it must be ok to quit
+-                        // immediately
+-                        Connection::get().unwrap().terminate_message_loop();
++                        // Dock Quit can arrive without a focused window. Deliver
++                        // Control-Q to the child panes directly and let the empty
++                        // mux close the GUI once the children have exited.
++                        let panes = Mux::get().iter_panes();
++                        if panes.is_empty() {
++                            Connection::get().unwrap().terminate_message_loop();
++                        }
++                        for pane in panes {
++                            if let Err(err) = pane.key_down(
++                                wezterm_term::KeyCode::Char('q'),
++                                wezterm_term::KeyModifiers::CTRL,
++                            ) {
++                                log::error!("Failed to request Exegesis quit: {err:#}");
++                            }
++                        }
+                     }
+                     KeyAssignment::SpawnWindow => {
+                         spawn_command(&SpawnCommand::default(), SpawnWhere::NewWindow);
+diff --git a/window/src/os/macos/app.rs b/window/src/os/macos/app.rs
+index 800b623..f3b6deb 100644
+--- a/window/src/os/macos/app.rs
++++ b/window/src/os/macos/app.rs
+@@ -1,13 +1,10 @@
+ use crate::connection::ConnectionOps;
+ use crate::macos::menu::RepresentedItem;
+-use crate::macos::{nsstring, nsstring_to_str};
++use crate::macos::nsstring_to_str;
+ use crate::menu::{Menu, MenuItem};
+ use crate::{ApplicationEvent, Connection};
+ use cocoa::appkit::NSApplicationTerminateReply;
+-use cocoa::base::id;
+-use cocoa::foundation::NSInteger;
+ use config::keyassignment::KeyAssignment;
+-use config::WindowCloseConfirmation;
+ use objc::declare::ClassDecl;
+ use objc::rc::StrongPtr;
+ use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
+@@ -21,43 +18,14 @@ extern "C" fn application_should_terminate(
+     _app: *mut Object,
+ ) -> u64 {
+     log::debug!("application termination requested");
+-    unsafe {
+-        match config::configuration().window_close_confirmation {
+-            WindowCloseConfirmation::NeverPrompt => terminate_now(),
+-            WindowCloseConfirmation::AlwaysPrompt => {
+-                let alert: id = msg_send![class!(NSAlert), alloc];
+-                let alert: id = msg_send![alert, init];
+-                let message_text = nsstring("Terminate WezTerm?");
+-                let info_text = nsstring("Detach and close all panes and terminate wezterm?");
+-                let cancel = nsstring("Cancel");
+-                let ok = nsstring("Ok");
+-
+-                let () = msg_send![alert, setMessageText: message_text];
+-                let () = msg_send![alert, setInformativeText: info_text];
+-                let () = msg_send![alert, addButtonWithTitle: cancel];
+-                let () = msg_send![alert, addButtonWithTitle: ok];
+-                #[allow(non_upper_case_globals)]
+-                const NSModalResponseCancel: NSInteger = 1000;
+-                #[allow(non_upper_case_globals, dead_code)]
+-                const NSModalResponseOK: NSInteger = 1001;
+-                let result: NSInteger = msg_send![alert, runModal];
+-                log::info!("alert result is {result}");
+-
+-                if result == NSModalResponseCancel {
+-                    NSApplicationTerminateReply::NSTerminateCancel as u64
+-                } else {
+-                    terminate_now()
+-                }
+-            }
+-        }
+-    }
+-}
+-
+-fn terminate_now() -> u64 {
+     if let Some(conn) = Connection::get() {
+-        conn.terminate_message_loop();
++        conn.dispatch_app_event(ApplicationEvent::PerformKeyAssignment(
++            KeyAssignment::QuitApplication,
++        ));
+     }
+-    NSApplicationTerminateReply::NSTerminateNow as u64
++    // Let the Textual child finish saving and exit. If saving fails, it
++    // stays open with the error and the user can retry Quit.
++    NSApplicationTerminateReply::NSTerminateCancel as u64
+ }
+
+ extern "C" fn application_will_finish_launching(
+diff --git a/window/src/os/macos/window.rs b/window/src/os/macos/window.rs
+index 41e90f8..3906482 100644
+--- a/window/src/os/macos/window.rs
++++ b/window/src/os/macos/window.rs
+@@ -512,11 +512,6 @@ impl Window {
+             let _: () = msg_send![*window, setRestorable: NO];
+
+             window.setReleasedWhenClosed_(NO);
+-            window.setBackgroundColor_(cocoa::appkit::NSColor::clearColor(nil));
+-
+-            // We could set this, but it makes the entire window, including
+-            // its titlebar, opaque to this fixed degree.
+-            // window.setAlphaValue_(0.4);
+
+             // Window positioning: the first window opens up in the center of
+             // the screen.  Subsequent windows will be offset from the position
+@@ -1061,6 +1056,16 @@ impl WindowInner {
+         };
+         unsafe {
+             self.window.setOpaque_(is_opaque);
++            // macOS 27 renders a clear background through the native title bar
++            // even for opaque windows. See wezterm/wezterm#8153 and #8240.
++            let background = if is_opaque == YES
++                && self.config.window_decorations.contains(WindowDecorations::TITLE)
++            {
++                msg_send![class!(NSColor), windowBackgroundColor]
++            } else {
++                cocoa::appkit::NSColor::clearColor(nil)
++            };
++            self.window.setBackgroundColor_(background);
+             // when transparent, also turn off the window shadow,
+             // because having the shadow enabled seems to correlate
+             // with ghostly remnants see:

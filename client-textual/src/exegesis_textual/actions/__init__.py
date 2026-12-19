@@ -1,4 +1,5 @@
 from exegesis_textual.actions.providers import (
+    InvalidToolArguments,
     claude_tools_from_specs,
     google_tools_from_specs,
     mistral_tools_from_specs,
@@ -10,10 +11,12 @@ from exegesis_textual.actions.providers import (
     tool_call_request_from_openai,
 )
 from exegesis_textual.actions.registry import (
+    CONFIRMATION_ONLY_ARGUMENTS,
     AppActionRequest,
     AppActionResult,
     AppActionSafety,
     AppActionSource,
+    AppActionStatus,
     AppActionSpec,
     ProviderToolSpec,
     ToolCallRequest,
@@ -24,15 +27,19 @@ from exegesis_textual.actions.registry import (
     palette_action_specs,
     provider_tool_specs,
     tool_action_specs,
+    validate_action_copy,
     validate_app_action_registry,
 )
 
 __all__ = [
+    "CONFIRMATION_ONLY_ARGUMENTS",
     "AppActionRequest",
     "AppActionResult",
     "AppActionSafety",
     "AppActionSource",
     "AppActionSpec",
+    "AppActionStatus",
+    "InvalidToolArguments",
     "ProviderToolSpec",
     "ToolCallRequest",
     "ToolCallResult",
@@ -51,5 +58,6 @@ __all__ = [
     "tool_call_request_from_google",
     "tool_call_request_from_mistral",
     "tool_call_request_from_openai",
+    "validate_action_copy",
     "validate_app_action_registry",
 ]

@@ -36,7 +36,7 @@ def _run(command: list[str], *, input_text: str | None = None) -> subprocess.Com
             timeout=_CLIPBOARD_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     if result.returncode != 0:
         return None

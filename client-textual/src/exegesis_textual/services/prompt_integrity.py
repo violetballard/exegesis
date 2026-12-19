@@ -34,8 +34,10 @@ def load_prompt_manifest(manifest_path: Path) -> PromptIdentity:
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise PromptIntegrityError("Packaged system prompt manifest is missing.") from exc
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PromptIntegrityError("Packaged system prompt manifest is invalid.") from exc
+    if not isinstance(raw, dict):
+        raise PromptIntegrityError("Packaged system prompt manifest is invalid.")
 
     prompt_id = raw.get("prompt_id")
     version = raw.get("version")
@@ -48,9 +50,13 @@ def load_prompt_manifest(manifest_path: Path) -> PromptIdentity:
 
 def load_verified_prompt(prompt_path: Path, manifest_path: Path, *, require_manifest: bool = True) -> tuple[str, PromptIdentity | None]:
     try:
-        prompt = prompt_path.read_text(encoding="utf-8").strip()
+        raw_bytes = prompt_path.read_bytes()
     except OSError as exc:
         raise PromptIntegrityError("Packaged system prompt is unavailable.") from exc
+    try:
+        prompt = raw_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise PromptIntegrityError("Packaged system prompt is invalid.") from exc
     if not prompt:
         raise PromptIntegrityError("Packaged system prompt is empty.")
 
@@ -63,7 +69,7 @@ def load_verified_prompt(prompt_path: Path, manifest_path: Path, *, require_mani
 
     if Path(identity.path).name != prompt_path.name:
         raise PromptIntegrityError("Packaged system prompt manifest points at the wrong prompt file.")
-    actual_hash = prompt_sha256(prompt_path)
+    actual_hash = hashlib.sha256(raw_bytes).hexdigest()
     if actual_hash != identity.sha256:
         raise PromptIntegrityError(
             f"Packaged system prompt hash mismatch for {identity.prompt_id}@{identity.version}."

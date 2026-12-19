@@ -1,7 +1,6 @@
-"""Workflow pane exports for the Textual shell scaffold."""
+"""Notebook workflow pane exports for the Exegesis Textual client."""
 
 from exegesis_textual.workflow.workflow_pane import (
-    WORKFLOW_CARD_MAP,
     WORKFLOW_PANE_COPY,
     WORKFLOW_TABBED_CONTENT_ID,
     WorkflowChat,
@@ -9,7 +8,6 @@ from exegesis_textual.workflow.workflow_pane import (
 )
 
 __all__ = [
-    "WORKFLOW_CARD_MAP",
     "WORKFLOW_PANE_COPY",
     "WORKFLOW_TABBED_CONTENT_ID",
     "WorkflowChat",

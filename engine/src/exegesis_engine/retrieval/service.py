@@ -1,2274 +1,747 @@
+"""
+Retrieval Service implementation for the exegesis engine.
+
+Coordinates full-text search (FTS) strategies, vector/embeddings fallback,
+hybrid result merging, lifecycle filters, and basket-promotion/retrieval provenance.
+"""
+
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable, Iterable, Mapping
+import logging
 import hashlib
+import hmac
 import json
-import math
-import re
 import sqlite3
-import uuid
+import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from contextvars import ContextVar
+from dataclasses import replace
 from datetime import date, datetime, timezone as _tz
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any, ClassVar, Iterator, Literal, cast
+from typing import Iterator, TypeVar, cast
 
 UTC = _tz.utc
 
 from exegesis_engine.audit import AuditLog
-
-if TYPE_CHECKING:
-    from exegesis_engine.docindex.service import DocIndexBuildOptions, DocIndexService
+from exegesis_engine.retrieval import fingerprints as _fp
 
 from exegesis_engine.retrieval.facade import (
     FTS_FIRST_POLICY,
     FTSStrategy,
-    build_retrieval_downstream_payload,
-    build_retrieval_excerpt_bundle_from_result,
-    build_retrieval_provenance_from_result,
-    build_retrieval_source_bundle_from_result,
-    primary_strategy_id,
     retrieval_policy_snapshot,
 )
-from exegesis_engine.retrieval.interface import StrategyRun
+from exegesis_engine.retrieval.constants import (
+    RETRIEVAL_EXCLUDED_DOC_LIFECYCLE_STATUSES as _RETRIEVAL_EXCLUDED_DOC_LIFECYCLE_STATUSES,
+    SOURCE_REF_KEYS as _SOURCE_REF_KEYS,
+    SUPPORTED_CONFIDENTIALITY_PROFILES as _SUPPORTED_CONFIDENTIALITY_PROFILES,
+    # retrieval.helpers imports this name from here.
+    SUPPORTED_FTS_PROMOTION_RETRIEVAL_MODES as _SUPPORTED_FTS_PROMOTION_RETRIEVAL_MODES,  # noqa: F401
+    FTS_MIN_SHORTLIST_ROWS as _FTS_MIN_SHORTLIST_ROWS,
+    basket_item_id_for_excerpt as _basket_item_id_for_excerpt,
+    fts_candidate_scan_limit as _fts_candidate_scan_limit,
+    fts_shortlist_limit as _fts_shortlist_limit,
+)
+from exegesis_engine.retrieval.interface import (
+    DocumentAuthority,
+    RetrievalCacheStorage,
+    SemanticSearchStrategy,
+    StrategyRun,
+)
+from exegesis_engine.retrieval.models import (
+    RetrievalConstraints,
+    RetrievalDocHit,
+    RetrievalHit,
+    RetrievalQuery,
+    _FTS_SOURCE_STRATEGY,
+    _SUPPORTED_RESULT_SOURCE_STRATEGIES,
+    _SUPPORTED_RETRIEVAL_INTENTS,
+    _VECTOR_SOURCE_STRATEGY,
+    _canonicalize_doc_types,
+    _date_range_list,
+    _normalize_document_id,
+    _normalize_supported_value,  # noqa: F401  (tests import it from this module)
+    _optional_text,
+    _parse_date_constraint_value,
+    _query_constraints_snapshot,
+    _query_fingerprint,
+    _require_document_label,
+    _required_compact_text,
+)
+from exegesis_engine.retrieval.policy import HYBRID_POLICY, completed_strategy_ids
+from exegesis_engine.retrieval.provenance_records import (
+    CandidateEvidenceRef,
+    DocHitProvenance,
+    DocumentExcerptProvenance,
+    DocumentFingerprintClaims,
+    ExcerptFingerprintClaims,
+    KeywordHitProvenance,
+    read_live_citations,
+)
+from exegesis_engine.retrieval import cache_storage as _cache_storage
+from exegesis_engine.retrieval.cache_storage import (
+    _DOC_META_FILE,
+    _RETRIEVAL_DIR,
+    MemoryCacheStorage,
+    _ensure_private_directory,
+)
+# The cache layout lived in this module; the trust service and tests still
+# import these names from it.
+from exegesis_engine.retrieval.cache_storage import (  # noqa: F401
+    _DOC_BLOBS,
+    _DOCUMENT_UPDATE_LOCK_FILE,
+    _FTS_DB_FILE,
+    _FTS_DB_LOCK_FILE,
+)
+from exegesis_engine.retrieval import excerpt_lookup as _excerpt_lookup
+from exegesis_engine.retrieval import hybrid as _hybrid
+from exegesis_engine.retrieval.hybrid import (
+    _HYBRID_EXACT_FTS_SCORE_CLOSE_DELTA,
+    _RECOGNIZED_READING_ORDER_KEYS,
+    _reciprocal_rank_score,
+    _safe_float,
+)
+from exegesis_engine.retrieval.results import RetrievalResult, _RetrievalRun, _citation_status
+from exegesis_engine.retrieval import promotion as _promotion
+from exegesis_engine.retrieval.promotion import (
+    _DEFAULT_DOC_LIFECYCLE_STATUS,
+    _LIFECYCLE_TRANSITION_KEYS,
+    _basket_item_add_kwargs_from_promotion_item,
+    _basket_item_ids_from_hits,
+    _basket_item_ids_from_items,
+    _doc_source_record_from_excerpt_citation,
+    _first_optional_ref_text,
+    _first_optional_text,
+    _first_text_as_stored,
+    _hit_fingerprint_lists,
+    _normalize_lifecycle_status,
+    _optional_ref_text,
+    _present_text_values,
+    _provenance_text_hash,
+    _source_type_from_provenance,
+    _with_promotion_item_fingerprint,
+)
+# The promotion rules lived in this module; retrieval.bundles, retrieval.helpers
+# and tests still import these names from it.
+from exegesis_engine.retrieval.promotion import (  # noqa: F401
+    _ALLOWED_BASKET_PROMOTION_ITEM_KEYS,
+    _ALLOWED_DOC_SOURCE_RECORD_KEYS,
+    _BASKET_PROMOTION_ITEM_KEY_KINDS,
+    _DOC_SOURCE_RECORD_KEY_KINDS,
+    _FTS_RESULT_BASKET_PROMOTION_SOURCE,
+    _PROMOTION_FIELD_VOCABULARIES,
+    _PROMOTION_MAPPING_KEY_KINDS,
+    _PROMOTION_TEXT_MAX_CHARS,
+    _basket_item_add_kwargs_from_promotion_items,
+    _shares_promotion_memo,
+)
 from exegesis_engine.retrieval.payload import (
     RETRIEVAL_DEMO_PATH_STEPS,
-    _basket_promotion_provenance_from_snapshot,
-    _context_bundle_fingerprint,
+    # The two link builders are used by retrieval.bundles; tests import them
+    # from this module, so they stay importable here.
+    _accepted_model_run_links_from_basket_items,  # noqa: F401
+    _basket_promotion_links_from_items,  # noqa: F401
 )
-from exegesis_engine.metrics.crypto import decrypt_bytes, encrypt_bytes
+from exegesis_engine.services.confidentiality_profile import enforces_confidentiality, is_confidentiality_profile
 
-_RETRIEVAL_DIR = ".retrieval"
-_KEY_FILE = "retrieval_v1.key"
-_DOC_META_FILE = "doc_meta_v1.enc.json"
-_FTS_DB_FILE = "fts_index_v1.enc.sqlite3"
-_DOC_BLOBS = "doc_blobs"
+logger = logging.getLogger(__name__)
+
+# Set after the first invalid stored lifecycle status is logged in this process.
+_INVALID_LIFECYCLE_STATUS_LOGGED = threading.Event()
+
+# Domain label for the subkey that keys title pseudonyms.
+_TITLE_PSEUDONYM_KEY_LABEL = b"exegesis.retrieval.title_pseudonym.v1"
+
 _FTS_SEGMENT_CHARS = 400
 _FTS_SEGMENT_OVERLAP_CHARS = 80
 _FTS_BOUNDARY_SCAN_CHARS = 40
-_SUPPORTED_RETRIEVAL_INTENTS = {"lookup", "compare", "summarize", "quote_find", "outline_support"}
-_SUPPORTED_CONFIDENTIALITY_PROFILES = {"confidential", "standard"}
-_FTS_SOURCE_STRATEGY = "fts"
-_FTS_RESULT_BASKET_PROMOTION_SOURCE = "fts_retrieval_result"
-_FTS_EXCERPT_LOOKUP_BASKET_PROMOTION_SOURCE = "fts_excerpt_lookup"
-_SUPPORTED_FTS_BASKET_PROMOTION_SOURCES = frozenset(
-    {
-        _FTS_RESULT_BASKET_PROMOTION_SOURCE,
-        _FTS_EXCERPT_LOOKUP_BASKET_PROMOTION_SOURCE,
-    }
-)
-_REQUIRED_BASKET_PROMOTION_TEXT_FIELDS = (
-    "item_id",
-    "basket_item_id",
-    "doc_id",
-    "excerpt_id",
-    "excerpt_text",
-    "snippet",
-    "source_hash",
-    "doc_fingerprint",
-    "doc_identity_fingerprint",
-    "doc_source_record_fingerprint",
-    "excerpt_fingerprint",
-    "excerpt_lookup_fingerprint",
-    "excerpt_text_hash",
-    "snippet_text_hash",
-    "basket_item_fingerprint",
-    "promotion_item_fingerprint",
-    "query_fingerprint",
-    "fts_match_query_fingerprint",
-    "result_fingerprint",
-)
-_REQUIRED_DOC_SOURCE_RECORD_TEXT_FIELDS = (
-    "doc_id",
-    "doc_type",
-    "source_type",
-    "source_hash",
-    "doc_fingerprint",
-    "doc_identity_fingerprint",
-    "source_strategy",
-    "retrieval_source_strategy",
-    "retrieval_backend",
-    "retrieval_mode",
-    "doc_source_record_fingerprint",
+# SQL function registered on every keyword-query connection.  The exact-phrase
+# rank is computed in SQL (it orders and limits the rows) against a phrase
+# folded by str.casefold; SQLite's lower() folds ASCII only, so the text is
+# folded by the same Python rule instead.
+_SQL_CASEFOLD_FUNCTION = "exegesis_casefold"
+_SQL_SOURCE_BINDING_FUNCTION = "exegesis_source_binding_matches"
+# A document-id list bound as one JSON-array parameter.  The candidate list of
+# a hybrid search is every active document of the project, so binding one
+# parameter per id would make every keyword search fail once a project passes
+# SQLite's host-parameter limit.  json_each reads the list inside the query,
+# so nothing is staged in a temporary table that could spill to disk.
+_SQL_DOC_ID_LIST = "(SELECT value FROM json_each(?))"
+_RECOGNIZED_DOC_REF_KEYS = (
+    *_SOURCE_REF_KEYS,
+    "section_id",
+    "section",
+    "section_title",
+    "page",
+    "page_number",
+    *_RECOGNIZED_READING_ORDER_KEYS,
 )
 
 
-def _canonicalize_doc_types(doc_types: tuple[str, ...]) -> tuple[str, ...]:
-    seen: set[str] = set()
-    normalized: list[str] = []
-    for doc_type in doc_types:
-        value = str(doc_type).strip().casefold()
-        if not value or value in seen:
-            continue
-        seen.add(value)
-        normalized.append(value)
-    return tuple(sorted(normalized))
+_FTS_ONLY_QUERY_PREFIXES = (
+    "force-exact-only:",
+    "literal-phrase-only:",
+    "exact-phrase-only:",
+    "force-literal-only:",
+    "force-fts-only:",
+    "exact-phrase:",
+    "literal-phrase:",
+    "force-literal:",
+    "literal-first:",
+    "force-exact:",
+    "exact-first:",
+    "exact-only:",
+    "fts-first:",
+    "force-fts:",
+    "fts-only:",
+    "literal-only:",
+    "literal:",
+    "keyword:",
+    "exact:",
+    "fts:",
+)
+# Longest first, so that a prefix is never matched by a shorter one it starts with.
+_FTS_ONLY_QUERY_PREFIXES_LONGEST_FIRST = tuple(sorted(_FTS_ONLY_QUERY_PREFIXES, key=len, reverse=True))
 
 
-def _optional_text(value: object) -> str | None:
-    if isinstance(value, str):
-        text = value.strip()
-        if text:
-            return text
-    return None
+class RetrievalStrategyUnavailableError(RuntimeError):
+    """A strategy failure whose message is fixed text, safe to record.
+
+    The retrieval result, its audit event and the log record why a strategy
+    did not run.  An arbitrary exception from the store, the extension or a
+    model runtime can quote a local path or an identifier, so only its type
+    is recorded; a strategy that wants to explain itself raises this class
+    with a message that carries no such detail.
+    """
 
 
-def _source_type_from_provenance(provenance: dict[str, object]) -> str | None:
-    return _optional_text(provenance.get("source_type"))
+def _strategy_failure_detail(error: BaseException) -> str:
+    """Describe a strategy failure without the text of an arbitrary exception."""
+    if isinstance(error, RetrievalStrategyUnavailableError):
+        return f"{type(error).__name__}: {error}"
+    return type(error).__name__
 
 
-def _first_optional_text(*values: object) -> str | None:
-    for value in values:
-        text = _optional_text(value)
-        if text is not None:
-            return text
-    return None
+def _sql_doc_id_list(doc_ids: Iterable[str]) -> str:
+    """Encode document ids as the single parameter of _SQL_DOC_ID_LIST."""
+    return json.dumps([str(doc_id) for doc_id in doc_ids])
 
 
-def _basket_item_id_for_excerpt(*, source_strategy: object, excerpt_id: object) -> str | None:
-    source = _optional_text(source_strategy)
-    excerpt = _optional_text(excerpt_id)
-    if source is None or excerpt is None:
-        return None
-    normalized_source = source.casefold()
-    if normalized_source != _FTS_SOURCE_STRATEGY:
-        return None
-    return f"retrieval:{normalized_source}:{excerpt}"
+def _sql_casefold(value: object) -> object:
+    """Fold text in SQL by the rule the query phrase is folded with."""
+    return value.casefold() if isinstance(value, str) else value
 
 
-def _basket_item_ids_from_items(items: list[dict[str, object]]) -> list[str]:
-    return [
-        str(item["basket_item_id"])
-        for item in items
-        if _optional_text(item.get("basket_item_id")) is not None
-    ]
+def _excerpt_structure_refs(
+    doc_meta: Mapping[str, object],
+    *,
+    excerpt_id: str,
+    char_start: int,
+    char_end: int,
+) -> tuple[dict[str, object], dict[str, str]]:
+    """Resolve the reference and structure keys a keyword row's provenance carries.
 
+    Per-excerpt refs (``excerpt_refs`` keyed by excerpt id, then by
+    ``start:end``) take precedence; a field they do not define falls back to
+    the document-level value.  ``source_ref_scope`` records, for each source
+    ref, whether it came from the excerpt or the document, so readers can tell
+    exact per-excerpt links from document-level fallbacks.  The section, page
+    and reading order are then normalized as provenance records them.
 
-def _basket_item_add_kwargs_from_promotion_item(
-    promotion_item: dict[str, object],
-) -> dict[str, object]:
-    for field_name in _REQUIRED_BASKET_PROMOTION_TEXT_FIELDS:
-        val = promotion_item.get(field_name)
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"promotion_item must carry a non-empty {field_name}")
-        if field_name not in ("excerpt_text", "snippet"):
-            if val != val.strip():
-                raise ValueError(f"promotion_item {field_name} must not contain leading or trailing whitespace")
-    basket_item_id = cast(str, promotion_item["basket_item_id"])
-    if promotion_item["item_id"] != basket_item_id:
-        raise ValueError("promotion_item item_id must match basket_item_id")
-    expected_basket_item_id = _basket_item_id_for_excerpt(
-        source_strategy=promotion_item.get("source_strategy"),
-        excerpt_id=promotion_item.get("excerpt_id"),
-    )
-    if basket_item_id != expected_basket_item_id:
-        raise ValueError("promotion_item basket_item_id must match FTS excerpt_id")
-    if promotion_item.get("source_strategy") != _FTS_SOURCE_STRATEGY:
-        raise ValueError("promotion_item must come from FTS source_strategy")
-    if promotion_item.get("retrieval_source_strategy") != _FTS_SOURCE_STRATEGY:
-        raise ValueError("promotion_item must carry FTS retrieval_source_strategy")
-    if promotion_item.get("retrieval_backend") != "sqlite_fts":
-        raise ValueError("promotion_item must carry sqlite_fts retrieval_backend")
-    if promotion_item.get("retrieval_mode") != "fts_first":
-        raise ValueError("promotion_item must carry fts_first retrieval_mode")
-    if promotion_item.get("basket_promotion_source") not in _SUPPORTED_FTS_BASKET_PROMOTION_SOURCES:
-        raise ValueError("promotion_item must carry FTS basket_promotion_source")
-    if promotion_item.get("item_type") != "excerpt":
-        raise ValueError("promotion_item must carry excerpt item_type")
-    doc_source_record = promotion_item.get("doc_source_record")
-    if not isinstance(doc_source_record, dict) or not doc_source_record:
-        raise ValueError("promotion_item must carry a non-empty doc_source_record")
-    for field_name in _REQUIRED_DOC_SOURCE_RECORD_TEXT_FIELDS:
-        val = doc_source_record.get(field_name)
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"promotion_item doc_source_record must carry a non-empty {field_name}")
-        if val != val.strip():
-            raise ValueError(f"promotion_item doc_source_record {field_name} must not contain leading or trailing whitespace")
-    embedded_doc_source_fingerprint = cast(str, doc_source_record["doc_source_record_fingerprint"])
-    if promotion_item["doc_source_record_fingerprint"] != embedded_doc_source_fingerprint:
-        raise ValueError("promotion_item doc_source_record_fingerprint must match doc_source_record")
-    expected_doc_source_fingerprint = RetrievalService._stable_fingerprint(
-        {
-            key: value
-            for key, value in doc_source_record.items()
-            if key != "doc_source_record_fingerprint"
-        }
-    )
-    if embedded_doc_source_fingerprint != expected_doc_source_fingerprint:
-        raise ValueError("promotion_item doc_source_record_fingerprint is stale")
-    for field_name in (
-        "doc_id",
-        "doc_type",
-        "source_type",
-        "source_hash",
-        "doc_fingerprint",
-        "doc_identity_fingerprint",
-        "source_strategy",
-        "retrieval_source_strategy",
-        "retrieval_backend",
-        "retrieval_mode",
-    ):
-        promotion_value = _optional_text(promotion_item.get(field_name))
-        if promotion_value is not None and _optional_text(doc_source_record.get(field_name)) != promotion_value:
-            raise ValueError(f"promotion_item doc_source_record must match {field_name}")
-    excerpt_text = cast(str, promotion_item["excerpt_text"])
-    expected_excerpt_text_hash = hashlib.sha256(excerpt_text.encode("utf-8")).hexdigest()
-    if promotion_item["excerpt_text_hash"] != expected_excerpt_text_hash:
-        raise ValueError("promotion_item excerpt_text_hash is stale")
-    hash_alias = _optional_text(promotion_item.get("hash"))
-    if hash_alias is not None and hash_alias != expected_excerpt_text_hash:
-        raise ValueError("promotion_item hash must match excerpt_text_hash")
-    snippet = cast(str, promotion_item["snippet"])
-    expected_snippet_text_hash = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
-    if promotion_item["snippet_text_hash"] != expected_snippet_text_hash:
-        raise ValueError("promotion_item snippet_text_hash is stale")
-    canonical_span = RetrievalService._canonicalize_span(promotion_item.get("span"))
-    if canonical_span is None:
-        raise ValueError("promotion_item must carry a valid span")
-    expected_excerpt_fingerprint = RetrievalService._build_excerpt_fingerprint(
-        doc_id=cast(str, promotion_item["doc_id"]),
-        excerpt_id=cast(str, promotion_item["excerpt_id"]),
-        span=canonical_span,
-        text_hash=expected_excerpt_text_hash,
-        source_hash=cast(str, promotion_item["source_hash"]),
-    )
-    if promotion_item["excerpt_fingerprint"] != expected_excerpt_fingerprint:
-        raise ValueError("promotion_item excerpt_fingerprint is stale")
-    expected_excerpt_lookup_fingerprint = RetrievalService._build_excerpt_lookup_fingerprint(
-        excerpt_id=cast(str, promotion_item["excerpt_id"]),
-        doc_id=cast(str, promotion_item["doc_id"]),
-        source_hash=cast(str, promotion_item["source_hash"]),
-        span=canonical_span,
-        text_hash=expected_excerpt_text_hash,
-        source_strategy=_FTS_SOURCE_STRATEGY,
-        retrieval_backend="sqlite_fts",
-        retrieval_mode="fts_first",
-        lookup_resolution="fts",
-    )
-    if promotion_item["excerpt_lookup_fingerprint"] != expected_excerpt_lookup_fingerprint:
-        raise ValueError("promotion_item excerpt_lookup_fingerprint is stale")
-    query_constraints = promotion_item.get("query_constraints")
-    query_constraints_fingerprint = _optional_text(
-        promotion_item.get("query_constraints_fingerprint")
-    )
-    if query_constraints is not None or query_constraints_fingerprint is not None:
-        if not isinstance(query_constraints, dict):
-            raise ValueError("promotion_item must carry query_constraints for query_constraints_fingerprint")
-        expected_query_constraints_fingerprint = RetrievalService._stable_fingerprint(query_constraints)
-        if query_constraints_fingerprint is None:
-            raise ValueError("promotion_item must carry query_constraints_fingerprint")
-        if query_constraints_fingerprint != expected_query_constraints_fingerprint:
-            raise ValueError("promotion_item query_constraints_fingerprint is stale")
-    expected_basket_item_fingerprint = RetrievalService._basket_item_fingerprint(promotion_item)
-    if promotion_item["basket_item_fingerprint"] != expected_basket_item_fingerprint:
-        raise ValueError("promotion_item basket_item_fingerprint is stale")
-    basket_item_ids = promotion_item.get("basket_item_ids")
-    if basket_item_ids is not None and (
-        not isinstance(basket_item_ids, list) or basket_item_id not in basket_item_ids
-    ):
-        raise ValueError("promotion_item basket_item_ids must include basket_item_id")
-    basket_item_fingerprints = promotion_item.get("basket_item_fingerprints")
-    if (
-        not isinstance(basket_item_fingerprints, list)
-        or expected_basket_item_fingerprint not in basket_item_fingerprints
-    ):
-        raise ValueError("promotion_item basket_item_fingerprints must include basket_item_fingerprint")
-    expected_promotion_item_fingerprint = RetrievalService._stable_fingerprint(
-        {
-            key: value
-            for key, value in promotion_item.items()
-            if key != "promotion_item_fingerprint"
-        }
-    )
-    if promotion_item["promotion_item_fingerprint"] != expected_promotion_item_fingerprint:
-        raise ValueError("promotion_item promotion_item_fingerprint is stale")
-    title_hint = promotion_item.get("title_hint")
-    label = title_hint if isinstance(title_hint, str) and title_hint.strip() else basket_item_id
-    return {
-        "item_id": basket_item_id,
-        "item_type": str(promotion_item.get("item_type") or "excerpt"),
-        "label": label,
-        "payload": copy.deepcopy(promotion_item),
-    }
+    Returns the resolved keys in the order provenance records them, and the
+    source ref scope.  Only document metadata is read, so a caller can tell a
+    row's section and page before building the rest of its provenance.
+    """
+    excerpt_refs = doc_meta.get("excerpt_refs")
+    exc_ref_dict: Mapping[str, object] = {}
+    if isinstance(excerpt_refs, dict) and excerpt_refs:
+        for key in (excerpt_id, f"{char_start}:{char_end}"):
+            candidate = excerpt_refs.get(key)
+            if isinstance(candidate, dict):
+                exc_ref_dict = candidate
+                break
 
+    refs: dict[str, object] = {}
+    source_ref_scope: dict[str, str] = {}
+    for ref_key in _RECOGNIZED_DOC_REF_KEYS:
+        scope = "excerpt"
+        val = _optional_ref_text(exc_ref_dict.get(ref_key))
+        if val is None:
+            scope = "document"
+            val = _optional_ref_text(doc_meta.get(ref_key))
+        if val is not None:
+            refs[ref_key] = val
+            if ref_key in _SOURCE_REF_KEYS:
+                source_ref_scope[ref_key] = scope
 
-def _basket_item_add_kwargs_from_promotion_items(
-    promotion_items: list[dict[str, object]],
-) -> list[dict[str, object]]:
-    return [_basket_item_add_kwargs_from_promotion_item(item) for item in promotion_items]
+    sec_id = refs.get("section_id") or refs.get("section") or refs.get("section_title")
+    if isinstance(sec_id, str) and sec_id.strip():
+        refs["section_id"] = sec_id.strip()
 
-
-def _basket_item_ids_from_hits(hits: list["RetrievalHit"]) -> list[str]:
-    return [
-        basket_item_id
-        for hit in hits
-        if (
-            basket_item_id := _basket_item_id_for_excerpt(
-                source_strategy=hit.source_strategy,
-                excerpt_id=hit.excerpt_id,
-            )
-        )
-        is not None
-    ]
-
-
-def _basket_item_fingerprints_from_items(items: list[dict[str, object]]) -> list[str]:
-    return _present_text_values(item.get("basket_item_fingerprint") for item in items)
-
-
-def _promotion_item_fingerprints_from_items(items: list[dict[str, object]]) -> list[str]:
-    return _present_text_values(item.get("promotion_item_fingerprint") for item in items)
-
-
-def _basket_promotion_rejection_fingerprints_from_items(items: list[dict[str, object]]) -> list[str]:
-    return _present_text_values(item.get("basket_promotion_rejection_fingerprint") for item in items)
-
-
-def _basket_promotion_rejection_reason_counts_from_items(items: list[dict[str, object]]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for item in items:
-        reason = _optional_text(item.get("basket_promotion_rejection_reason"))
-        if reason is not None:
-            counts[reason] = counts.get(reason, 0) + 1
-    return counts
-
-
-def _present_text_values(values: Iterator[object]) -> list[str]:
-    normalized: list[str] = []
-    for value in values:
-        text = _optional_text(value)
-        if text is not None:
-            normalized.append(text)
-    return normalized
-
-
-def _unique_text_values(values: Iterator[object]) -> list[str]:
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        text = _optional_text(value)
-        if text is None or text in seen:
-            continue
-        seen.add(text)
-        normalized.append(text)
-    return normalized
-
-
-def _required_compact_text(value: object, *, field_name: str) -> str:
-    if not isinstance(value, str):
-        raise TypeError(f"{field_name} must be text")
-    text = " ".join(value.split())
-    if not text:
-        raise ValueError(f"{field_name} is required")
-    return text
-
-
-def _parse_date_constraint_value(value: str, *, field_name: str) -> date:
-    try:
-        return datetime.fromisoformat(value).date()
-    except ValueError:
+    raw_page = refs.get("page_number") or refs.get("page")
+    if raw_page is not None:
         try:
-            return date.fromisoformat(value)
-        except ValueError as exc:
-            raise ValueError(f"{field_name} must contain ISO date values") from exc
+            page_int = int(str(raw_page).strip())
+            if page_int > 0:
+                refs["page_number"] = page_int
+        except (ValueError, TypeError):
+            pass
+
+    raw_order = None
+    for order_key in _RECOGNIZED_READING_ORDER_KEYS:
+        if order_key in exc_ref_dict:
+            raw_order = exc_ref_dict[order_key]
+            break
+        if order_key in doc_meta:
+            raw_order = doc_meta[order_key]
+            break
+    if raw_order is not None:
+        try:
+            refs["reading_order"] = int(str(raw_order).strip())
+        except (ValueError, TypeError):
+            refs.pop("reading_order", None)
+    return refs, source_ref_scope
 
 
-def _optional_list_like(value: object) -> list[object] | None:
-    if value is None:
-        return None
-    if isinstance(value, list):
-        return copy.deepcopy(value)
-    if isinstance(value, tuple):
-        return list(value)
-    return [value]
+def _excerpt_structure_span(
+    refs: Mapping[str, object],
+    *,
+    char_start: int,
+    char_end: int,
+) -> dict[str, object]:
+    """The span a keyword row's provenance records: its char_range plus its section, page and reading order."""
+    span_data: dict[str, object] = {"char_range": {"start": char_start, "end": char_end}}
+    if "section_id" in refs:
+        span_data["section_id"] = refs["section_id"]
+    if "page_number" in refs:
+        span_data["page_number"] = refs["page_number"]
+        span_data["page"] = refs["page_number"]
+    if "reading_order" in refs:
+        span_data["reading_order"] = refs["reading_order"]
+    return span_data
 
 
-def _normalize_supported_value(value: object, *, field_name: str, allowed: set[str]) -> str:
-    normalized = str(value).strip().casefold()
-    if normalized not in allowed:
-        raise ValueError(f"unsupported {field_name}: {normalized}")
-    return normalized
+# The document metadata one retrieval reads, held for its stages: the service
+# that took it and the parsed metadata.  See
+# RetrievalService._retrieval_doc_meta_view.
+_RETRIEVAL_DOC_META_VIEW: ContextVar[tuple[object, dict[str, dict[str, object]]] | None] = ContextVar(
+    "exegesis_retrieval_doc_meta_view",
+    default=None,
+)
 
 
-@dataclass(frozen=True)
-class RetrievalConstraints:
-    max_results: int = 10
-    doc_types: tuple[str, ...] = ()
-    date_range: tuple[str, str] | None = None
-    require_citations: bool = False
-    section_hint: str | None = None
-    prefer_exact_matches: bool = False
-
-    def __post_init__(self) -> None:
-        if isinstance(self.max_results, bool) or not isinstance(self.max_results, int):
-            raise TypeError("max_results must be an integer retrieval limit, not bool or non-int")
-        if self.max_results < 1:
-            raise ValueError("max_results must be greater than zero")
-        if self.max_results > 1000:
-            raise ValueError("max_results must not exceed 1000")
-        object.__setattr__(self, "doc_types", _canonicalize_doc_types(self.doc_types))
-        if len(self.doc_types) > 20:
-            raise ValueError("doc_types must not exceed 20 unique filters")
-        for dt in self.doc_types:
-            if len(dt) > 50:
-                raise ValueError("each doc_type filter must not exceed 50 characters")
-        if self.date_range is not None:
-            if isinstance(self.date_range, (set, dict)):
-                raise TypeError("date_range must be an ordered iterable")
-            if isinstance(self.date_range, (str, bytes, bytearray)):
-                raise TypeError("date_range must be a tuple or list of strings")
-            try:
-                iter(self.date_range)
-            except TypeError as exc:
-                raise TypeError("date_range must be an iterable of values or None") from exc
-            elements = list(self.date_range)
-            if len(elements) != 2:
-                raise ValueError("date_range must contain exactly two non-empty values")
-            for val in elements:
-                if not isinstance(val, str):
-                    raise TypeError("each date_range value must be a string")
-            normalized = tuple(val.strip() for val in elements)
-            if any(not value for value in normalized):
-                raise ValueError("date_range must contain exactly two non-empty values")
-            for val in normalized:
-                if len(val) > 50:
-                    raise ValueError("each date_range value must not exceed 50 characters")
-            start_date = _parse_date_constraint_value(normalized[0], field_name="date_range")
-            end_date = _parse_date_constraint_value(normalized[1], field_name="date_range")
-            if start_date > end_date:
-                raise ValueError("date_range start must be on or before end")
-            object.__setattr__(self, "date_range", normalized)
-        hint = _optional_text(self.section_hint)
-        if hint is not None:
-            if len(hint) > 100:
-                raise ValueError("section_hint must not exceed 100 characters")
-        object.__setattr__(self, "section_hint", hint)
-
-
-@dataclass(frozen=True)
-class RetrievalQuery:
-    query_text: str
-    scope: str
-    intent: Literal["lookup", "compare", "summarize", "quote_find", "outline_support"]
-    constraints: RetrievalConstraints = field(default_factory=RetrievalConstraints)
-    confidentiality_profile: Literal["confidential", "standard"] = "confidential"
-
-    def __post_init__(self) -> None:
-        compact_query = _required_compact_text(self.query_text, field_name="query_text")
-        if len(compact_query) > 1000:
-            raise ValueError("query_text must not exceed 1000 characters")
-        object.__setattr__(self, "query_text", compact_query)
-        compact_scope = _required_compact_text(self.scope, field_name="scope")
-        if len(compact_scope) > 100:
-            raise ValueError("scope must not exceed 100 characters")
-        object.__setattr__(self, "scope", compact_scope)
-        object.__setattr__(
-            self,
-            "intent",
-            _normalize_supported_value(
-                self.intent,
-                field_name="intent",
-                allowed=_SUPPORTED_RETRIEVAL_INTENTS,
-            ),
-        )
-        object.__setattr__(
-            self,
-            "confidentiality_profile",
-            _normalize_supported_value(
-                self.confidentiality_profile,
-                field_name="confidentiality_profile",
-                allowed=_SUPPORTED_CONFIDENTIALITY_PROFILES,
-            ),
-        )
-
-
-@dataclass(frozen=True)
-class RetrievalHit:
-    doc_id: str
-    excerpt_id: str | None
-    excerpt_text: str | None
-    span: dict[str, object]
-    title_hint: str | None
-    score: float
-    source_strategy: Literal["fts"]
-    rationale: str | None
-    node_path: list[dict[str, str]] | None
-    provenance: dict[str, object]
-
-    def __post_init__(self) -> None:
-        if self.source_strategy != _FTS_SOURCE_STRATEGY:
-            raise ValueError("source_strategy must be fts for the FTS-first retrieval lane")
-
-    def as_dict(self) -> dict[str, object]:
-        payload = {
-            "doc_id": self.doc_id,
-            "excerpt_id": self.excerpt_id,
-            "excerpt_text": self.excerpt_text,
-            "snippet": self.excerpt_text,
-            "span": copy.deepcopy(self.span),
-            "title_hint": self.title_hint,
-            "score": self.score,
-            "source_strategy": self.source_strategy,
-            "retrieval_source_strategy": self.source_strategy,
-            "rationale": self.rationale,
-            "node_path": copy.deepcopy(self.node_path),
-            "provenance": copy.deepcopy(self.provenance),
-        }
-        basket_item_id = _basket_item_id_for_excerpt(
-            source_strategy=self.source_strategy,
-            excerpt_id=self.excerpt_id,
-        )
-        if basket_item_id is not None:
-            payload["basket_item_id"] = basket_item_id
-            payload["basket_item_ids"] = [basket_item_id]
-            provenance = payload.get("provenance")
-            if isinstance(provenance, dict):
-                provenance["basket_item_id"] = basket_item_id
-                provenance["basket_item_ids"] = [basket_item_id]
-        query_fingerprint = self.provenance.get("query_fingerprint")
-        if isinstance(query_fingerprint, str) and query_fingerprint:
-            payload["query_fingerprint"] = query_fingerprint
-        fts_match_query_fingerprint = self.provenance.get("fts_match_query_fingerprint")
-        if isinstance(fts_match_query_fingerprint, str) and fts_match_query_fingerprint:
-            payload["fts_match_query_fingerprint"] = fts_match_query_fingerprint
-        query_scope = self.provenance.get("query_scope")
-        if isinstance(query_scope, str) and query_scope:
-            payload["query_scope"] = query_scope
-        query_intent = self.provenance.get("query_intent")
-        if isinstance(query_intent, str) and query_intent:
-            payload["query_intent"] = query_intent
-        query_date_range = self.provenance.get("query_date_range")
-        if isinstance(query_date_range, list):
-            payload["query_date_range"] = copy.deepcopy(query_date_range)
-        source_hash = self.provenance.get("source_hash")
-        if isinstance(source_hash, str) and source_hash:
-            payload["source_hash"] = source_hash
-        doc_type = self.provenance.get("doc_type")
-        if isinstance(doc_type, str) and doc_type:
-            payload["doc_type"] = doc_type
-        source_type = _source_type_from_provenance(self.provenance)
-        if source_type is not None:
-            payload["source_type"] = source_type
-        candidate_doc_count = self.provenance.get("candidate_doc_count")
-        if isinstance(candidate_doc_count, int):
-            payload["candidate_doc_count"] = candidate_doc_count
-        candidate_resolution = self.provenance.get("candidate_resolution")
-        if isinstance(candidate_resolution, dict):
-            payload["candidate_resolution"] = copy.deepcopy(candidate_resolution)
-        result_fingerprint = self.provenance.get("result_fingerprint")
-        if isinstance(result_fingerprint, str) and result_fingerprint:
-            payload["result_fingerprint"] = result_fingerprint
-        doc_rank = self.provenance.get("doc_rank")
-        if isinstance(doc_rank, int):
-            payload["doc_rank"] = doc_rank
-        fts_rank = self.provenance.get("fts_rank")
-        if isinstance(fts_rank, (int, float)):
-            payload["fts_rank"] = fts_rank
-        fts_shortlist_doc_ids = self.provenance.get("fts_shortlist_doc_ids")
-        if isinstance(fts_shortlist_doc_ids, list):
-            payload["fts_shortlist_doc_ids"] = copy.deepcopy(fts_shortlist_doc_ids)
-        retrieval_backend = self.provenance.get("retrieval_backend")
-        if isinstance(retrieval_backend, str) and retrieval_backend:
-            payload["retrieval_backend"] = retrieval_backend
-        retrieval_mode = self.provenance.get("retrieval_mode")
-        if isinstance(retrieval_mode, str) and retrieval_mode:
-            payload["retrieval_mode"] = retrieval_mode
-        doc_fingerprint = self.provenance.get("doc_fingerprint")
-        if isinstance(doc_fingerprint, str) and doc_fingerprint:
-            payload["doc_fingerprint"] = doc_fingerprint
-        doc_identity_fingerprint = self.provenance.get("doc_identity_fingerprint")
-        if isinstance(doc_identity_fingerprint, str) and doc_identity_fingerprint:
-            payload["doc_identity_fingerprint"] = doc_identity_fingerprint
-        excerpt_fingerprint = self.provenance.get("excerpt_fingerprint")
-        if isinstance(excerpt_fingerprint, str) and excerpt_fingerprint:
-            payload["excerpt_fingerprint"] = excerpt_fingerprint
-        excerpt_lookup_fingerprint = self.provenance.get("excerpt_lookup_fingerprint")
-        if isinstance(excerpt_lookup_fingerprint, str) and excerpt_lookup_fingerprint:
-            payload["excerpt_lookup_fingerprint"] = excerpt_lookup_fingerprint
-        excerpt_text_hash = self.provenance.get("excerpt_text_hash") or self.provenance.get("hash")
-        if isinstance(excerpt_text_hash, str) and excerpt_text_hash:
-            payload["excerpt_text_hash"] = excerpt_text_hash
-        snippet_text_hash = self.provenance.get("snippet_text_hash")
-        if isinstance(snippet_text_hash, str) and snippet_text_hash:
-            payload["snippet_text_hash"] = snippet_text_hash
-        rank = self.provenance.get("rank")
-        if isinstance(rank, int):
-            payload["rank"] = rank
-        matched_terms = self.provenance.get("matched_terms")
-        if isinstance(matched_terms, list):
-            payload["matched_terms"] = copy.deepcopy(matched_terms)
-        match_count = self.provenance.get("match_count")
-        if isinstance(match_count, int):
-            payload["match_count"] = match_count
-        retrieval_backend = self.provenance.get("retrieval_backend")
-        if isinstance(retrieval_backend, str) and retrieval_backend:
-            payload["retrieval_backend"] = retrieval_backend
-        retrieval_mode = self.provenance.get("retrieval_mode")
-        if isinstance(retrieval_mode, str) and retrieval_mode:
-            payload["retrieval_mode"] = retrieval_mode
-        retrieval_policy = self.provenance.get("retrieval_policy")
-        if isinstance(retrieval_policy, dict):
-            payload["retrieval_policy"] = copy.deepcopy(retrieval_policy)
-        return payload
-
-
-@dataclass(frozen=True)
-class RetrievalDocHit:
-    doc_id: str
-    title_hint: str | None
-    source_hash: str
-    top_excerpt_id: str | None
-    top_score: float
-    source_strategy: Literal["fts"]
-    excerpt_count: int
-    provenance: dict[str, object]
-
-    def __post_init__(self) -> None:
-        if self.source_strategy != _FTS_SOURCE_STRATEGY:
-            raise ValueError("source_strategy must be fts for the FTS-first retrieval lane")
-
-    def as_dict(self) -> dict[str, object]:
-        payload = {
-            "doc_id": self.doc_id,
-            "title_hint": self.title_hint,
-            "source_hash": self.source_hash,
-            "top_excerpt_id": self.top_excerpt_id,
-            "top_score": self.top_score,
-            "source_strategy": self.source_strategy,
-            "retrieval_source_strategy": self.source_strategy,
-            "excerpt_count": self.excerpt_count,
-            "provenance": copy.deepcopy(self.provenance),
-        }
-        query_fingerprint = self.provenance.get("query_fingerprint")
-        if isinstance(query_fingerprint, str) and query_fingerprint:
-            payload["query_fingerprint"] = query_fingerprint
-        fts_match_query_fingerprint = self.provenance.get("fts_match_query_fingerprint")
-        if isinstance(fts_match_query_fingerprint, str) and fts_match_query_fingerprint:
-            payload["fts_match_query_fingerprint"] = fts_match_query_fingerprint
-        query_scope = self.provenance.get("query_scope")
-        if isinstance(query_scope, str) and query_scope:
-            payload["query_scope"] = query_scope
-        query_intent = self.provenance.get("query_intent")
-        if isinstance(query_intent, str) and query_intent:
-            payload["query_intent"] = query_intent
-        query_date_range = self.provenance.get("query_date_range")
-        if isinstance(query_date_range, list):
-            payload["query_date_range"] = copy.deepcopy(query_date_range)
-        candidate_doc_count = self.provenance.get("candidate_doc_count")
-        if isinstance(candidate_doc_count, int):
-            payload["candidate_doc_count"] = candidate_doc_count
-        candidate_resolution = self.provenance.get("candidate_resolution")
-        if isinstance(candidate_resolution, dict):
-            payload["candidate_resolution"] = copy.deepcopy(candidate_resolution)
-        result_fingerprint = self.provenance.get("result_fingerprint")
-        if isinstance(result_fingerprint, str) and result_fingerprint:
-            payload["result_fingerprint"] = result_fingerprint
-        fts_shortlist_doc_ids = self.provenance.get("fts_shortlist_doc_ids")
-        if isinstance(fts_shortlist_doc_ids, list):
-            payload["fts_shortlist_doc_ids"] = copy.deepcopy(fts_shortlist_doc_ids)
-        retrieval_backend = self.provenance.get("retrieval_backend")
-        if isinstance(retrieval_backend, str) and retrieval_backend:
-            payload["retrieval_backend"] = retrieval_backend
-        retrieval_mode = self.provenance.get("retrieval_mode")
-        if isinstance(retrieval_mode, str) and retrieval_mode:
-            payload["retrieval_mode"] = retrieval_mode
-        doc_type = self.provenance.get("doc_type")
-        if isinstance(doc_type, str) and doc_type:
-            payload["doc_type"] = doc_type
-        source_type = _source_type_from_provenance(self.provenance)
-        if source_type is not None:
-            payload["source_type"] = source_type
-        doc_fingerprint = self.provenance.get("doc_fingerprint")
-        if isinstance(doc_fingerprint, str) and doc_fingerprint:
-            payload["doc_fingerprint"] = doc_fingerprint
-        doc_identity_fingerprint = self.provenance.get("doc_identity_fingerprint")
-        if isinstance(doc_identity_fingerprint, str) and doc_identity_fingerprint:
-            payload["doc_identity_fingerprint"] = doc_identity_fingerprint
-        doc_source_record = self.provenance.get("doc_source_record")
-        if isinstance(doc_source_record, dict):
-            payload["doc_source_record"] = copy.deepcopy(doc_source_record)
-        doc_source_record_fingerprint = self.provenance.get("doc_source_record_fingerprint")
-        if isinstance(doc_source_record_fingerprint, str) and doc_source_record_fingerprint:
-            payload["doc_source_record_fingerprint"] = doc_source_record_fingerprint
-        top_excerpt_fingerprint = self.provenance.get("top_excerpt_fingerprint")
-        if isinstance(top_excerpt_fingerprint, str) and top_excerpt_fingerprint:
-            payload["top_excerpt_fingerprint"] = top_excerpt_fingerprint
-        top_basket_item_id = self.provenance.get("top_basket_item_id")
-        if isinstance(top_basket_item_id, str) and top_basket_item_id:
-            payload["top_basket_item_id"] = top_basket_item_id
-        top_excerpt_lookup_fingerprint = self.provenance.get("top_excerpt_lookup_fingerprint")
-        if isinstance(top_excerpt_lookup_fingerprint, str) and top_excerpt_lookup_fingerprint:
-            payload["top_excerpt_lookup_fingerprint"] = top_excerpt_lookup_fingerprint
-        top_excerpt_text_hash = self.provenance.get("top_excerpt_text_hash")
-        if isinstance(top_excerpt_text_hash, str) and top_excerpt_text_hash:
-            payload["top_excerpt_text_hash"] = top_excerpt_text_hash
-        top_excerpt_span = self.provenance.get("top_excerpt_span")
-        if isinstance(top_excerpt_span, dict):
-            payload["top_excerpt_span"] = copy.deepcopy(top_excerpt_span)
-        top_excerpt_rank = self.provenance.get("top_excerpt_rank")
-        if isinstance(top_excerpt_rank, int):
-            payload["top_excerpt_rank"] = top_excerpt_rank
-        top_fts_rank = self.provenance.get("top_fts_rank")
-        if isinstance(top_fts_rank, (int, float)):
-            payload["top_fts_rank"] = top_fts_rank
-        retrieval_backend = self.provenance.get("retrieval_backend")
-        if isinstance(retrieval_backend, str) and retrieval_backend:
-            payload["retrieval_backend"] = retrieval_backend
-        retrieval_mode = self.provenance.get("retrieval_mode")
-        if isinstance(retrieval_mode, str) and retrieval_mode:
-            payload["retrieval_mode"] = retrieval_mode
-        retrieval_policy = self.provenance.get("retrieval_policy")
-        if isinstance(retrieval_policy, dict):
-            payload["retrieval_policy"] = copy.deepcopy(retrieval_policy)
-        return payload
-
-
-@dataclass(frozen=True)
-class RetrievalResult:
-    query: RetrievalQuery
-    doc_hits: list[RetrievalDocHit]
-    hits: list[RetrievalHit]
-    diagnostics: dict[str, object]
-    evidence: dict[str, object]
-    audit_ref: str
-    result_fingerprint: str
-
-    def to_downstream_payload(self) -> dict[str, object]:
-        """Return the stable retrieval contract for drafting/patching/research.
-
-        The payload keeps the canonical query, policy, doc hits, excerpt hits,
-        manifest, and evidence in one deterministic structure so downstream
-        engine flows do not have to reassemble or reinterpret retrieval state.
-        """
-        query = self._query_snapshot()
-        retrieval_policy = self._retrieval_policy_snapshot()
-        citation_bundle = self.citation_bundle()
-        retrieval_doc_bundle = self.retrieval_doc_bundle()
-        retrieval_excerpt_bundle = self.retrieval_excerpt_bundle()
-        citation_status = dict(citation_bundle["citation_status"])
-        retrieval_summary = self._retrieval_summary_snapshot(
-            retrieval_policy=retrieval_policy,
-            citation_status=citation_status,
-        )
-        retrieval_provenance = self._retrieval_provenance_snapshot(
-            citation_bundle=citation_bundle,
-            citation_status=citation_status,
-            retrieval_policy=retrieval_policy,
-        )
-        retrieval_basket_promotion_bundle = self.retrieval_basket_promotion_bundle()
-        retrieval_source_bundle = self._retrieval_source_bundle_snapshot(
-            query=query,
-            retrieval_policy=retrieval_policy,
-            citation_bundle=citation_bundle,
-            citation_status=citation_status,
-            retrieval_summary=retrieval_summary,
-            retrieval_basket_promotion_bundle=retrieval_basket_promotion_bundle,
-        )
-        basket_promotion_items = self.basket_promotion_items()
-        return build_retrieval_downstream_payload(
-            query=query,
-            policy=retrieval_policy,
-            audit_ref=self.audit_ref,
-            result_fingerprint=self.result_fingerprint,
-            retrieval_backend=self.diagnostics["retrieval_backend"],
-            retrieval_mode=self.diagnostics["retrieval_mode"],
-            citation_status=citation_status,
-            retrieval_citation_bundle=citation_bundle,
-            retrieval_doc_bundle=retrieval_doc_bundle,
-            retrieval_excerpt_bundle=retrieval_excerpt_bundle,
-            retrieval_summary=retrieval_summary,
-            doc_hits=[doc_hit.as_dict() for doc_hit in self.doc_hits],
-            excerpt_hits=self._excerpt_hit_snapshots(),
-            retrieval_diagnostics=dict(self.diagnostics),
-            retrieval_manifest=dict(self.diagnostics["retrieval_manifest"]),
-            retrieval_evidence=dict(self.evidence),
-            retrieval_provenance=retrieval_provenance,
-            retrieval_basket_promotion_bundle=retrieval_basket_promotion_bundle,
-            source_bundle_fingerprint=cast(str, retrieval_source_bundle["source_bundle_fingerprint"]),
-            retrieval_source_bundle=retrieval_source_bundle,
-            basket_promotion_items=basket_promotion_items,
-        )
-
-    def citation_bundle(self) -> dict[str, object]:
-        """Return deterministic doc/excerpt citations and query context for downstream flows."""
-        active_strategy_ids = list(self.diagnostics["active_strategy_ids"])
-        deferred_strategy_ids = list(self.diagnostics["deferred_strategy_ids"])
-        citation_status = self._citation_status_snapshot()
-        basket_promotion_items = self.basket_promotion_items()
-        basket_promotion_count = len(basket_promotion_items)
-        basket_item_fingerprints = _basket_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_item_fingerprints = _promotion_item_fingerprints_from_items(basket_promotion_items)
-        query_date_range = (
-            list(self.query.constraints.date_range)
-            if self.query.constraints.date_range is not None
-            else None
-        )
-        fts_shortlist_doc_ids = self.diagnostics.get("fts_shortlist_doc_ids", [])
-        if isinstance(fts_shortlist_doc_ids, list):
-            fts_shortlist_doc_ids = copy.deepcopy(fts_shortlist_doc_ids)
-        elif isinstance(fts_shortlist_doc_ids, tuple):
-            fts_shortlist_doc_ids = list(fts_shortlist_doc_ids)
-        else:
-            fts_shortlist_doc_ids = []
-        candidate_resolution = self.diagnostics.get("candidate_resolution")
-        if isinstance(candidate_resolution, dict):
-            candidate_resolution = copy.deepcopy(candidate_resolution)
-        else:
-            candidate_resolution = None
-        return {
-            "query_fingerprint": self.diagnostics["query_fingerprint"],
-            "fts_match_query_fingerprint": self.diagnostics["fts_match_query_fingerprint"],
-            "result_fingerprint": self.result_fingerprint,
-            "query_scope": self.query.scope,
-            "query_intent": self.query.intent,
-            "query_constraints": RetrievalService._query_constraints_snapshot(self.query),
-            "query_date_range": query_date_range,
-            "candidate_doc_count": self.diagnostics.get("candidate_doc_count"),
-            "candidate_resolution": candidate_resolution,
-            "fts_shortlist_doc_ids": fts_shortlist_doc_ids,
-            "retrieval_backend": self.diagnostics["retrieval_backend"],
-            "retrieval_mode": self.diagnostics["retrieval_mode"],
-            "retrieval_policy": copy.deepcopy(self.diagnostics["retrieval_policy"]),
-            "active_strategy_ids": active_strategy_ids,
-            "deferred_strategy_ids": deferred_strategy_ids,
-            "citation_status": citation_status,
-            "retrieval_evidence_fingerprint": self.evidence.get("retrieval_evidence_fingerprint"),
-            "doc_count": len(self.doc_hits),
-            "excerpt_count": len(self.hits),
-            "basket_promotion_items": copy.deepcopy(basket_promotion_items),
-            "basket_promotion_count": basket_promotion_count,
-            "basket_promotion_ready": basket_promotion_count > 0,
-            "basket_item_ids": _basket_item_ids_from_items(basket_promotion_items),
-            "basket_item_fingerprints": basket_item_fingerprints,
-            "basket_promotion_item_fingerprints": basket_promotion_item_fingerprints,
-            "doc_hits_fingerprint": self.diagnostics["doc_hits_fingerprint"],
-            "excerpt_hits_fingerprint": self.diagnostics["excerpt_hits_fingerprint"],
-            "doc_citations": self._doc_citation_snapshots(),
-            "excerpt_citations": self._excerpt_citation_snapshots(),
-        }
-
-    def as_downstream_payload(self) -> dict[str, object]:
-        """Return the canonical downstream payload using result-oriented naming."""
-
-        return self.to_downstream_payload()
-
-    def as_dict(self) -> dict[str, object]:
-        """Return the canonical downstream payload using dict-oriented naming.
-
-        Retrieval consumers already treat hits and doc hits as dict-shaped
-        snapshots. Keeping a plain ``as_dict`` alias on the result object makes
-        the retrieval contract easier to consume in generic code without
-        changing the underlying payload shape.
-        """
-
-        return self.to_downstream_payload()
-
-    def source_bundle(self) -> dict[str, object]:
-        """Return the deterministic retrieval source snapshot for downstream engine flows."""
-
-        return self._retrieval_source_bundle_snapshot()
-
-    def retrieval_provenance_bundle(self) -> dict[str, object]:
-        """Return the deterministic retrieval provenance snapshot for downstream engine flows."""
-
-        return copy.deepcopy(self.to_downstream_payload()["retrieval_provenance"])
-
-    def retrieval_doc_bundle(self) -> dict[str, object]:
-        """Return the deterministic doc-focused snapshot for downstream engine flows."""
-
-        bundle_context = self._retrieval_bundle_context_snapshot()
-        return {
-            **bundle_context,
-            "doc_count": len(self.doc_hits),
-            "doc_hits": [doc_hit.as_dict() for doc_hit in self.doc_hits],
-            "doc_citations": self._doc_citation_snapshots(),
-        }
-
-    def retrieval_excerpt_bundle(self) -> dict[str, object]:
-        """Return the deterministic excerpt-focused snapshot for downstream engine flows."""
-
-        bundle_context = self._retrieval_bundle_context_snapshot()
-        basket_promotion_items = self.basket_promotion_items()
-        basket_promotion_rejection_items = self.basket_promotion_rejection_items()
-        basket_promotion_rejection_reasons = _unique_text_values(
-            item.get("basket_promotion_rejection_reason")
-            for item in basket_promotion_rejection_items
-        )
-        basket_promotion_count = len(basket_promotion_items)
-        basket_item_fingerprints = _basket_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_item_fingerprints = _promotion_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_rejection_fingerprints = _basket_promotion_rejection_fingerprints_from_items(
-            basket_promotion_rejection_items
-        )
-        basket_promotion_rejection_reason_counts = (
-            _basket_promotion_rejection_reason_counts_from_items(basket_promotion_rejection_items)
-        )
-        return {
-            **bundle_context,
-            "doc_count": len(self.doc_hits),
-            "excerpt_count": len(self.hits),
-            "excerpt_hits": self._excerpt_hit_snapshots(),
-            "excerpt_citations": self._excerpt_citation_snapshots(),
-            "basket_promotion_items": copy.deepcopy(basket_promotion_items),
-            "basket_promotion_rejection_items": copy.deepcopy(basket_promotion_rejection_items),
-            "basket_promotion_rejection_count": len(basket_promotion_rejection_items),
-            "basket_promotion_rejection_reasons": basket_promotion_rejection_reasons,
-            "basket_promotion_rejection_reason_counts": basket_promotion_rejection_reason_counts,
-            "basket_promotion_count": basket_promotion_count,
-            "basket_promotion_ready": basket_promotion_count > 0,
-            "basket_item_ids": _basket_item_ids_from_items(basket_promotion_items),
-            "basket_item_fingerprints": basket_item_fingerprints,
-            "basket_promotion_item_fingerprints": basket_promotion_item_fingerprints,
-            "basket_promotion_rejection_fingerprints": basket_promotion_rejection_fingerprints,
-        }
-
-    def retrieval_context_bundle(self) -> dict[str, object]:
-        """Return the canonical retrieval context for drafting, patching, and research flows."""
-
-        downstream_payload = self.to_downstream_payload()
-        basket_promotion_items = self.basket_promotion_items()
-        basket_promotion_rejection_items = self.basket_promotion_rejection_items()
-        basket_promotion_rejection_reasons = _unique_text_values(
-            item.get("basket_promotion_rejection_reason")
-            for item in basket_promotion_rejection_items
-        )
-        basket_promotion_count = len(basket_promotion_items)
-        basket_item_ids = _basket_item_ids_from_items(basket_promotion_items)
-        basket_item_fingerprints = _basket_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_item_fingerprints = _promotion_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_rejection_fingerprints = _basket_promotion_rejection_fingerprints_from_items(
-            basket_promotion_rejection_items
-        )
-        basket_promotion_rejection_reason_counts = (
-            _basket_promotion_rejection_reason_counts_from_items(basket_promotion_rejection_items)
-        )
-        basket_promotion_bundle = downstream_payload["retrieval_basket_promotion_bundle"]
-        basket_promotion_provenance = _basket_promotion_provenance_from_snapshot(
-            downstream_payload,
-            basket_promotion_bundle=basket_promotion_bundle,
-            basket_promotion_items=basket_promotion_items,
-            basket_promotion_rejection_items=basket_promotion_rejection_items,
-            basket_promotion_count=basket_promotion_count,
-            basket_item_ids=basket_item_ids,
-            basket_item_fingerprints=basket_item_fingerprints,
-            source_bundle_fingerprint=downstream_payload.get("source_bundle_fingerprint"),
-        )
-        bundle = {
-            "audit_ref": self.audit_ref,
-            "result_fingerprint": self.result_fingerprint,
-            "fts_match_query_fingerprint": downstream_payload.get("fts_match_query_fingerprint"),
-            "query_fingerprint": downstream_payload.get("query_fingerprint"),
-            "query": copy.deepcopy(downstream_payload["query"]),
-            "retrieval_policy": copy.deepcopy(downstream_payload["retrieval_policy"]),
-            "retrieval_manifest": copy.deepcopy(downstream_payload["retrieval_manifest"]),
-            "retrieval_summary": copy.deepcopy(downstream_payload["retrieval_summary"]),
-            "citation_status": copy.deepcopy(downstream_payload["citation_status"]),
-            "retrieval_downstream_payload": copy.deepcopy(downstream_payload),
-            "retrieval_citation_bundle": copy.deepcopy(downstream_payload["retrieval_citation_bundle"]),
-            "retrieval_doc_bundle": copy.deepcopy(downstream_payload["retrieval_doc_bundle"]),
-            "retrieval_excerpt_bundle": copy.deepcopy(downstream_payload["retrieval_excerpt_bundle"]),
-            "retrieval_provenance": copy.deepcopy(downstream_payload["retrieval_provenance"]),
-            "retrieval_basket_promotion_bundle": copy.deepcopy(basket_promotion_bundle),
-            "retrieval_source_bundle": copy.deepcopy(downstream_payload["retrieval_source_bundle"]),
-            "retrieval_evidence": copy.deepcopy(downstream_payload["retrieval_evidence"]),
-            "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-            "basket_promotion_provenance": basket_promotion_provenance,
-            "basket_promotion_items": copy.deepcopy(basket_promotion_items),
-            "basket_item_add_kwargs": _basket_item_add_kwargs_from_promotion_items(basket_promotion_items),
-            "basket_promotion_rejection_items": copy.deepcopy(basket_promotion_rejection_items),
-            "basket_promotion_rejection_count": len(basket_promotion_rejection_items),
-            "basket_promotion_rejection_reasons": basket_promotion_rejection_reasons,
-            "basket_promotion_rejection_reason_counts": basket_promotion_rejection_reason_counts,
-            "basket_promotion_count": basket_promotion_count,
-            "basket_promotion_ready": basket_promotion_count > 0,
-            "basket_item_ids": basket_item_ids,
-            "basket_item_fingerprints": basket_item_fingerprints,
-            "basket_promotion_item_fingerprints": basket_promotion_item_fingerprints,
-            "basket_promotion_rejection_fingerprints": basket_promotion_rejection_fingerprints,
-        }
-        bundle["context_bundle_fingerprint"] = _context_bundle_fingerprint(bundle)
-        return bundle
-
-    def basket_promotion_items(self) -> list[dict[str, object]]:
-        """Return deterministic excerpt references ready for context-basket promotion."""
-
-        items: list[dict[str, object]] = []
-        query_constraints = RetrievalService._query_constraints_snapshot(self.query)
-        query_constraints_fingerprint = RetrievalService._stable_fingerprint(query_constraints)
-        citation_status = self._citation_status_snapshot()
-        retrieval_evidence_fingerprint = self.evidence.get("retrieval_evidence_fingerprint")
-        doc_rank_by_id = {
-            doc_hit.doc_id: doc_hit.provenance.get("doc_rank")
-            for doc_hit in self.doc_hits
-        }
-        doc_provenance_by_id = {
-            doc_hit.doc_id: doc_hit.provenance
-            for doc_hit in self.doc_hits
-        }
-        for hit in self.hits:
-            if hit.excerpt_id is None:
-                continue
-            if self._basket_promotion_rejection_reason(hit) is not None:
-                continue
-            basket_item_id = _basket_item_id_for_excerpt(
-                source_strategy=hit.source_strategy,
-                excerpt_id=hit.excerpt_id,
-            )
-            doc_provenance = doc_provenance_by_id.get(hit.doc_id, {})
-            doc_source_record = RetrievalService._doc_source_record_for_hit(
-                hit,
-                doc_provenance=doc_provenance,
-            )
-            item = {
-                "item_id": basket_item_id,
-                "basket_item_id": basket_item_id,
-                "item_type": "excerpt",
-                "doc_id": hit.doc_id,
-                "score": hit.score,
-                "doc_type": hit.provenance.get("doc_type"),
-                "source_type": _source_type_from_provenance(hit.provenance),
-                "title_hint": hit.title_hint,
-                "source_hash": hit.provenance.get("source_hash"),
-                "doc_fingerprint": doc_provenance.get("doc_fingerprint"),
-                "doc_identity_fingerprint": hit.provenance.get("doc_identity_fingerprint"),
-                "doc_source_record": doc_source_record,
-                "doc_source_record_fingerprint": doc_source_record["doc_source_record_fingerprint"],
-                "excerpt_id": hit.excerpt_id,
-                "excerpt_text": hit.excerpt_text,
-                "snippet": _first_optional_text(hit.provenance.get("snippet"), hit.excerpt_text),
-                "snippet_text_hash": hit.provenance.get("snippet_text_hash"),
-                "excerpt_fingerprint": hit.provenance.get("excerpt_fingerprint"),
-                "excerpt_lookup_fingerprint": hit.provenance.get("excerpt_lookup_fingerprint"),
-                "excerpt_text_hash": hit.provenance.get("excerpt_text_hash") or hit.provenance.get("hash"),
-                "span": copy.deepcopy(hit.provenance.get("span")),
-                "doc_rank": doc_rank_by_id.get(hit.doc_id),
-                "rank": hit.provenance.get("rank"),
-                "fts_rank": hit.provenance.get("fts_rank"),
-                "matched_terms": copy.deepcopy(hit.provenance.get("matched_terms")),
-                "match_count": hit.provenance.get("match_count"),
-                "source_strategy": hit.source_strategy,
-                "retrieval_source_strategy": hit.provenance.get(
-                    "retrieval_source_strategy",
-                    hit.source_strategy,
-                ),
-                "basket_promotion_source": _FTS_RESULT_BASKET_PROMOTION_SOURCE,
-                "retrieval_backend": hit.provenance.get("retrieval_backend"),
-                "retrieval_mode": hit.provenance.get("retrieval_mode"),
-                "retrieval_policy": copy.deepcopy(hit.provenance.get("retrieval_policy")),
-                "query_scope": self.query.scope,
-                "query_intent": self.query.intent,
-                "query_constraints": copy.deepcopy(query_constraints),
-                "query_constraints_fingerprint": query_constraints_fingerprint,
-                "query_date_range": list(self.query.constraints.date_range)
-                if self.query.constraints.date_range is not None
-                else None,
-                "query_fingerprint": hit.provenance.get("query_fingerprint"),
-                "fts_match_query_fingerprint": hit.provenance.get("fts_match_query_fingerprint"),
-                "citation_status": copy.deepcopy(citation_status),
-                "retrieval_evidence_fingerprint": retrieval_evidence_fingerprint,
-                "result_fingerprint": self.result_fingerprint,
-                "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-            }
-            item["basket_item_fingerprint"] = RetrievalService._basket_item_fingerprint(item)
-            item["basket_item_fingerprints"] = [item["basket_item_fingerprint"]]
-            RetrievalService._with_promotion_item_fingerprint(item)
-            items.append(item)
-        return items
-
-    def _hit_has_complete_basket_promotion_provenance(self, hit: RetrievalHit) -> bool:
-        return self._basket_promotion_rejection_reason(hit) is None
-
-    def _basket_promotion_rejection_reason(self, hit: RetrievalHit) -> str | None:
-        provenance = hit.provenance
-        provenance_doc_id = provenance.get("doc_id")
-        if not isinstance(hit.doc_id, str) or not hit.doc_id:
-            return "missing_doc_id"
-        if not isinstance(provenance_doc_id, str) or provenance_doc_id != hit.doc_id:
-            return "stale_doc_id"
-        doc_provenance = next(
-            (doc_hit.provenance for doc_hit in self.doc_hits if doc_hit.doc_id == hit.doc_id),
-            None,
-        )
-        if doc_provenance is None:
-            return "missing_doc_hit"
-        provenance_excerpt_id = provenance.get("excerpt_id")
-        if not isinstance(provenance_excerpt_id, str) or provenance_excerpt_id != hit.excerpt_id:
-            return "stale_excerpt_id"
-        if (
-            _basket_item_id_for_excerpt(
-                source_strategy=hit.source_strategy,
-                excerpt_id=hit.excerpt_id,
-            )
-            is None
-        ):
-            return "missing_basket_item_id"
-        score = hit.score
-        if not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(score):
-            return "invalid_score"
-        source_strategy = provenance.get("source_strategy")
-        retrieval_source_strategy = provenance.get("retrieval_source_strategy")
-        if (
-            source_strategy != _FTS_SOURCE_STRATEGY
-            or retrieval_source_strategy != _FTS_SOURCE_STRATEGY
-            or hit.source_strategy != _FTS_SOURCE_STRATEGY
-        ):
-            return "non_fts_source_strategy"
-        if (
-            provenance.get("retrieval_backend") != "sqlite_fts"
-            or provenance.get("retrieval_mode") != "fts_first"
-        ):
-            return "non_fts_backend"
-        if provenance.get("query_fingerprint") != self.diagnostics.get("query_fingerprint"):
-            return "stale_query_fingerprint"
-        if provenance.get("fts_match_query_fingerprint") != self.diagnostics.get(
-            "fts_match_query_fingerprint"
-        ):
-            return "stale_fts_match_query_fingerprint"
-        provenance_result_fingerprint = provenance.get("result_fingerprint")
-        if not isinstance(provenance_result_fingerprint, str) or not provenance_result_fingerprint:
-            return "missing_result_fingerprint"
-        if provenance_result_fingerprint != self.result_fingerprint:
-            return "stale_result_fingerprint"
-        required_text_field_reasons = {
-            "source_hash": "missing_source_hash",
-            "doc_identity_fingerprint": "missing_doc_identity_fingerprint",
-            "excerpt_fingerprint": "missing_excerpt_fingerprint",
-            "excerpt_lookup_fingerprint": "missing_excerpt_lookup_fingerprint",
-            "excerpt_text_hash": "missing_excerpt_text_hash",
-            "snippet_text_hash": "missing_snippet_text_hash",
-        }
-        for field, reason in required_text_field_reasons.items():
-            if not isinstance(provenance.get(field), str) or not provenance[field]:
-                return reason
-        rank = provenance.get("rank")
-        fts_rank = provenance.get("fts_rank")
-        matched_terms = provenance.get("matched_terms")
-        match_count = provenance.get("match_count")
-        if not isinstance(rank, int) or isinstance(rank, bool) or rank < 1:
-            return "invalid_rank"
-        if fts_rank is not None:
-            if not isinstance(fts_rank, (int, float)) or isinstance(fts_rank, bool):
-                return "invalid_fts_rank"
-            # A non-finite rank (NaN / +-inf) is numeric but breaks deterministic
-            # ordering and serializes to an invalid JSON token (NaN/Infinity) in
-            # the provenance fingerprint, so it can never anchor a stable promotion.
-            if not math.isfinite(fts_rank):
-                return "invalid_fts_rank"
-        if (
-            not isinstance(matched_terms, list)
-            or not matched_terms
-            or any(not isinstance(term, str) or not term for term in matched_terms)
-        ):
-            return "missing_matched_terms"
-        # The live match path derives matched_terms from `_query_terms`, which
-        # tokenizes a casefolded query with `\w+`. Each term is therefore a single
-        # casefolded word token. A non-canonical term (uppercased, punctuated, or
-        # multi-token) could never match the live derivation, so it breaks
-        # deterministic match provenance. Checking canonical form before the
-        # distinctness gate also closes the casefold-collision hole where terms like
-        # ["Memo", "memo"] are set-distinct yet collapse under the live dedup.
-        if any(
-            term != term.casefold() or re.fullmatch(r"\w+", term) is None
-            for term in matched_terms
-        ):
-            return "noncanonical_matched_terms"
-        # The live match path derives matched_terms from a deduplicated query-term
-        # set, so distinct terms are an invariant. A duplicate term in a stored
-        # snapshot inflates match_count and breaks deterministic match provenance,
-        # so reject it rather than letting it anchor an unstable promotion.
-        if len(set(matched_terms)) != len(matched_terms):
-            return "duplicate_matched_terms"
-        if (
-            not isinstance(match_count, int)
-            or isinstance(match_count, bool)
-            or match_count != len(matched_terms)
-        ):
-            return "stale_match_count"
-        if not isinstance(hit.excerpt_text, str) or not hit.excerpt_text:
-            return "missing_excerpt_text"
-        expected_matched_terms = list(
-            RetrievalService._matched_query_terms(
-                RetrievalService._query_terms(self.query.query_text),
-                hit.excerpt_text,
-            )
-        )
-        if matched_terms != expected_matched_terms:
-            return "stale_matched_terms"
-        expected_text_hash = hashlib.sha256(hit.excerpt_text.encode("utf-8")).hexdigest()
-        if provenance["excerpt_text_hash"] != expected_text_hash:
-            return "stale_excerpt_text_hash"
-        if isinstance(provenance.get("hash"), str) and provenance["hash"] != expected_text_hash:
-            return "stale_excerpt_hash"
-        source_hash = provenance["source_hash"]
-        if doc_provenance.get("source_hash") != source_hash:
-            return "stale_source_hash"
-        doc_type = _optional_text(provenance.get("doc_type"))
-        source_type = _optional_text(provenance.get("source_type"))
-        if doc_type is None or source_type is None:
-            return "missing_source_type"
-        if source_type != doc_type:
-            return "stale_source_type"
-        expected_doc_identity_fingerprint = RetrievalService._stable_fingerprint(
-            {
-                "doc_id": hit.doc_id,
-                "source_hash": source_hash,
-                "doc_type": doc_type,
-            }
-        )
-        if provenance["doc_identity_fingerprint"] != expected_doc_identity_fingerprint:
-            return "stale_doc_identity_fingerprint"
-        if doc_provenance.get("doc_identity_fingerprint") != expected_doc_identity_fingerprint:
-            return "stale_doc_identity_fingerprint"
-        doc_fingerprint = _optional_text(doc_provenance.get("doc_fingerprint"))
-        if doc_fingerprint is None:
-            return "missing_doc_fingerprint"
-        hit_doc_fingerprint = _optional_text(provenance.get("doc_fingerprint"))
-        if hit_doc_fingerprint is not None and hit_doc_fingerprint != doc_fingerprint:
-            return "stale_doc_fingerprint"
-        doc_provenance_type = _optional_text(doc_provenance.get("doc_type"))
-        doc_source_type = _optional_text(doc_provenance.get("source_type"))
-        if doc_provenance_type != doc_type:
-            return "stale_doc_type"
-        if doc_source_type != doc_type:
-            return "stale_doc_source_type"
-        doc_source_strategy = doc_provenance.get(
-            "source_strategy",
-            doc_provenance.get("retrieval_source_strategy"),
-        )
-        if doc_source_strategy != _FTS_SOURCE_STRATEGY:
-            return "non_fts_doc_source_strategy"
-        if doc_provenance.get("retrieval_source_strategy") != _FTS_SOURCE_STRATEGY:
-            return "non_fts_doc_source_strategy"
-        if (
-            doc_provenance.get("retrieval_backend") != "sqlite_fts"
-            or doc_provenance.get("retrieval_mode") != "fts_first"
-        ):
-            return "non_fts_doc_backend"
-        expected_doc_source_record = RetrievalService._doc_source_record_for_hit(
-            hit,
-            doc_provenance=doc_provenance,
-        )
-        for source_snapshot in (provenance, doc_provenance):
-            if not self._matches_expected_doc_source_record(
-                source_snapshot,
-                expected_doc_source_record=expected_doc_source_record,
-            ):
-                return "stale_doc_source_record"
-        snippet = _optional_text(provenance.get("snippet"))
-        if snippet is not None and snippet != hit.excerpt_text:
-            return "stale_snippet"
-        expected_snippet_hash = hashlib.sha256((snippet or hit.excerpt_text).encode("utf-8")).hexdigest()
-        if provenance["snippet_text_hash"] != expected_snippet_hash:
-            return "stale_snippet_text_hash"
-        hit_span = hit.span
-        provenance_span = provenance.get("span")
-        if hit_span is None or provenance_span is None:
-            return "missing_span"
-        canonical_hit_span = RetrievalService._canonicalize_span(hit_span)
-        canonical_provenance_span = RetrievalService._canonicalize_span(provenance_span)
-        if canonical_hit_span is None or canonical_provenance_span is None:
-            return "invalid_span"
-        if canonical_hit_span != canonical_provenance_span:
-            return "stale_span"
-        expected_excerpt_fingerprint = RetrievalService._build_excerpt_fingerprint(
-            doc_id=hit.doc_id,
-            excerpt_id=hit.excerpt_id,
-            span=canonical_provenance_span,
-            text_hash=expected_text_hash,
-            source_hash=source_hash,
-        )
-        if provenance["excerpt_fingerprint"] != expected_excerpt_fingerprint:
-            return "stale_excerpt_fingerprint"
-        expected_lookup_fingerprint = RetrievalService._build_excerpt_lookup_fingerprint(
-            excerpt_id=hit.excerpt_id,
-            doc_id=hit.doc_id,
-            source_hash=source_hash,
-            span=canonical_provenance_span,
-            text_hash=expected_text_hash,
-            source_strategy=_FTS_SOURCE_STRATEGY,
-            retrieval_backend="sqlite_fts",
-            retrieval_mode="fts_first",
-            lookup_resolution="fts",
-        )
-        if provenance["excerpt_lookup_fingerprint"] != expected_lookup_fingerprint:
-            return "stale_excerpt_lookup_fingerprint"
-        return None
-
-    def basket_promotion_rejection_items(self) -> list[dict[str, object]]:
-        """Return deterministic evidence for FTS hits withheld from basket promotion."""
-
-        items: list[dict[str, object]] = []
-        doc_provenance_by_id = {
-            doc_hit.doc_id: doc_hit.provenance
-            for doc_hit in self.doc_hits
-        }
-        for hit in self.hits:
-            if hit.excerpt_id is None:
-                continue
-            reason = self._basket_promotion_rejection_reason(hit)
-            if reason is None:
-                continue
-            doc_provenance = doc_provenance_by_id.get(hit.doc_id)
-            expected_doc_source_record = None
-            if doc_provenance is not None:
-                expected_doc_source_record = RetrievalService._doc_source_record_for_hit(
-                    hit,
-                    doc_provenance=doc_provenance,
-                )
-            item = {
-                "doc_id": hit.doc_id,
-                "excerpt_id": hit.excerpt_id,
-                "title_hint": hit.title_hint,
-                "source_strategy": hit.source_strategy,
-                "retrieval_source_strategy": hit.provenance.get(
-                    "retrieval_source_strategy",
-                    hit.source_strategy,
-                ),
-                "basket_item_id": _basket_item_id_for_excerpt(
-                    source_strategy=hit.source_strategy,
-                    excerpt_id=hit.excerpt_id,
-                ),
-                "score": hit.score,
-                "rejection_reason": reason,
-                "basket_promotion_rejection_reason": reason,
-                "basket_promotion_source": _FTS_RESULT_BASKET_PROMOTION_SOURCE,
-                "source_hash": hit.provenance.get("source_hash"),
-                "doc_type": hit.provenance.get("doc_type"),
-                "source_type": _source_type_from_provenance(hit.provenance),
-                "doc_fingerprint": hit.provenance.get("doc_fingerprint"),
-                "doc_identity_fingerprint": hit.provenance.get("doc_identity_fingerprint"),
-                "doc_source_record": copy.deepcopy(hit.provenance.get("doc_source_record")),
-                "doc_source_record_fingerprint": hit.provenance.get(
-                    "doc_source_record_fingerprint"
-                ),
-                "span": copy.deepcopy(hit.provenance.get("span")),
-                "excerpt_text_hash": hit.provenance.get("excerpt_text_hash")
-                or hit.provenance.get("hash"),
-                "snippet_text_hash": hit.provenance.get("snippet_text_hash"),
-                "excerpt_fingerprint": hit.provenance.get("excerpt_fingerprint"),
-                "excerpt_lookup_fingerprint": hit.provenance.get("excerpt_lookup_fingerprint"),
-                "retrieval_backend": hit.provenance.get("retrieval_backend"),
-                "retrieval_mode": hit.provenance.get("retrieval_mode"),
-                "rank": hit.provenance.get("rank"),
-                "fts_rank": hit.provenance.get("fts_rank"),
-                "matched_terms": copy.deepcopy(hit.provenance.get("matched_terms")),
-                "match_count": hit.provenance.get("match_count"),
-                "query_fingerprint": hit.provenance.get("query_fingerprint"),
-                "fts_match_query_fingerprint": hit.provenance.get("fts_match_query_fingerprint"),
-                "expected_query_fingerprint": self.diagnostics.get("query_fingerprint"),
-                "expected_fts_match_query_fingerprint": self.diagnostics.get(
-                    "fts_match_query_fingerprint"
-                ),
-                "result_fingerprint": self.result_fingerprint,
-                "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-            }
-            if expected_doc_source_record is not None:
-                item["expected_doc_source_record"] = copy.deepcopy(expected_doc_source_record)
-                item["expected_doc_source_record_fingerprint"] = expected_doc_source_record[
-                    "doc_source_record_fingerprint"
-                ]
-                doc_source_mismatch_fields = self._doc_source_record_mismatch_fields(
-                    hit.provenance,
-                    expected_doc_source_record=expected_doc_source_record,
-                )
-                if doc_source_mismatch_fields:
-                    item["doc_source_mismatch_fields"] = doc_source_mismatch_fields
-                if doc_provenance is not None:
-                    doc_hit_source_mismatch_fields = self._doc_source_record_mismatch_fields(
-                        doc_provenance,
-                        expected_doc_source_record=expected_doc_source_record,
-                    )
-                    if doc_hit_source_mismatch_fields:
-                        item["doc_hit_source_mismatch_fields"] = doc_hit_source_mismatch_fields
-            expected_matched_terms = list(
-                RetrievalService._matched_query_terms(
-                    RetrievalService._query_terms(self.query.query_text),
-                    hit.excerpt_text,
-                )
-            )
-            item["expected_matched_terms"] = expected_matched_terms
-            item["expected_match_count"] = len(expected_matched_terms)
-            match_mismatch_fields = self._match_mismatch_fields(
-                item,
-                expected_matched_terms=expected_matched_terms,
-            )
-            if match_mismatch_fields:
-                item["match_mismatch_fields"] = match_mismatch_fields
-            query_mismatch_fields = self._query_mismatch_fields(item)
-            if query_mismatch_fields:
-                item["query_mismatch_fields"] = query_mismatch_fields
-            item["basket_promotion_rejection_fingerprint"] = RetrievalService._stable_fingerprint(item)
-            items.append(item)
-        return items
-
-    @staticmethod
-    def _match_mismatch_fields(
-        item: dict[str, object],
-        *,
-        expected_matched_terms: list[str],
-    ) -> list[str]:
-        mismatch_fields: list[str] = []
-        matched_terms = item.get("matched_terms")
-        if matched_terms != expected_matched_terms:
-            mismatch_fields.append("matched_terms")
-        match_count = item.get("match_count")
-        if match_count != len(expected_matched_terms):
-            mismatch_fields.append("match_count")
-        return mismatch_fields
-
-    @staticmethod
-    def _query_mismatch_fields(item: dict[str, object]) -> list[str]:
-        mismatch_fields: list[str] = []
-        query_fingerprint = _optional_text(item.get("query_fingerprint"))
-        expected_query_fingerprint = _optional_text(item.get("expected_query_fingerprint"))
-        if expected_query_fingerprint is not None:
-            if query_fingerprint != expected_query_fingerprint:
-                mismatch_fields.append("query_fingerprint")
-        elif query_fingerprint is None:
-            mismatch_fields.append("query_fingerprint")
-
-        fts_match_query_fingerprint = _optional_text(item.get("fts_match_query_fingerprint"))
-        expected_fts_match_query_fingerprint = _optional_text(
-            item.get("expected_fts_match_query_fingerprint")
-        )
-        if expected_fts_match_query_fingerprint is not None:
-            if fts_match_query_fingerprint != expected_fts_match_query_fingerprint:
-                mismatch_fields.append("fts_match_query_fingerprint")
-        elif fts_match_query_fingerprint is None:
-            mismatch_fields.append("fts_match_query_fingerprint")
-        return mismatch_fields
-
-    @staticmethod
-    def _doc_source_record_mismatch_fields(
-        source_snapshot: dict[str, object],
-        *,
-        expected_doc_source_record: dict[str, object],
-    ) -> list[str]:
-        mismatch_fields: list[str] = []
-        embedded_record = source_snapshot.get("doc_source_record")
-        if not isinstance(embedded_record, dict):
-            mismatch_fields.append("doc_source_record")
-        else:
-            record_keys = sorted(set(embedded_record) | set(expected_doc_source_record))
-            for key in record_keys:
-                if embedded_record.get(key) != expected_doc_source_record.get(key):
-                    mismatch_fields.append(f"doc_source_record.{key}")
-        record_fingerprint = source_snapshot.get("doc_source_record_fingerprint")
-        expected_fingerprint = expected_doc_source_record.get("doc_source_record_fingerprint")
-        if record_fingerprint != expected_fingerprint:
-            mismatch_fields.append("doc_source_record_fingerprint")
-        return mismatch_fields
-
-    @staticmethod
-    def _matches_expected_doc_source_record(
-        source_snapshot: dict[str, object],
-        *,
-        expected_doc_source_record: dict[str, object],
-    ) -> bool:
-        embedded_record = source_snapshot.get("doc_source_record")
-        if not isinstance(embedded_record, dict):
-            return False
-        if embedded_record != expected_doc_source_record:
-            return False
-        record_fingerprint = source_snapshot.get("doc_source_record_fingerprint")
-        expected_fingerprint = expected_doc_source_record.get("doc_source_record_fingerprint")
-        return (
-            isinstance(record_fingerprint, str)
-            and bool(record_fingerprint)
-            and record_fingerprint == expected_fingerprint
-        )
-
-    def _excerpt_hit_snapshots(self) -> list[dict[str, object]]:
-        basket_items_by_excerpt_id = {
-            str(item["excerpt_id"]): item
-            for item in self.basket_promotion_items()
-            if isinstance(item.get("excerpt_id"), str)
-        }
-        rejection_items_by_excerpt_id = {
-            str(item["excerpt_id"]): item
-            for item in self.basket_promotion_rejection_items()
-            if isinstance(item.get("excerpt_id"), str)
-        }
-        snapshots: list[dict[str, object]] = []
-        for hit in self.hits:
-            snapshot = hit.as_dict()
-            if hit.excerpt_id is not None:
-                basket_item = basket_items_by_excerpt_id.get(hit.excerpt_id)
-                if basket_item is not None and isinstance(basket_item.get("basket_item_fingerprint"), str):
-                    basket_item_id = basket_item.get("basket_item_id")
-                    if isinstance(basket_item_id, str) and basket_item_id:
-                        snapshot["basket_item_id"] = basket_item_id
-                        snapshot["basket_item_ids"] = [basket_item_id]
-                    doc_source_record = basket_item.get("doc_source_record")
-                    if isinstance(doc_source_record, dict):
-                        snapshot["doc_source_record"] = copy.deepcopy(doc_source_record)
-                    doc_source_record_fingerprint = basket_item.get("doc_source_record_fingerprint")
-                    if isinstance(doc_source_record_fingerprint, str) and doc_source_record_fingerprint:
-                        snapshot["doc_source_record_fingerprint"] = doc_source_record_fingerprint
-                    snapshot["basket_item_fingerprint"] = basket_item["basket_item_fingerprint"]
-                    snapshot["basket_item_fingerprints"] = [basket_item["basket_item_fingerprint"]]
-                    snapshot["promotion_item_fingerprint"] = basket_item["promotion_item_fingerprint"]
-                    snapshot["basket_promotion_item"] = copy.deepcopy(basket_item)
-                    snapshot["basket_promotion_items"] = [copy.deepcopy(basket_item)]
-                    provenance = snapshot.get("provenance")
-                    if isinstance(provenance, dict):
-                        if isinstance(basket_item_id, str) and basket_item_id:
-                            provenance["basket_item_id"] = basket_item_id
-                            provenance["basket_item_ids"] = [basket_item_id]
-                        if isinstance(doc_source_record, dict):
-                            provenance["doc_source_record"] = copy.deepcopy(doc_source_record)
-                        if isinstance(doc_source_record_fingerprint, str) and doc_source_record_fingerprint:
-                            provenance["doc_source_record_fingerprint"] = doc_source_record_fingerprint
-                        provenance["basket_item_fingerprint"] = basket_item["basket_item_fingerprint"]
-                        provenance["basket_item_fingerprints"] = [basket_item["basket_item_fingerprint"]]
-                        provenance["promotion_item_fingerprint"] = basket_item[
-                            "promotion_item_fingerprint"
-                        ]
-                        provenance["basket_promotion_item"] = copy.deepcopy(basket_item)
-                        provenance["basket_promotion_items"] = [copy.deepcopy(basket_item)]
-                rejection_item = rejection_items_by_excerpt_id.get(hit.excerpt_id)
-                if rejection_item is not None:
-                    rejection_reason = rejection_item.get("basket_promotion_rejection_reason")
-                    rejection_fingerprint = rejection_item.get("basket_promotion_rejection_fingerprint")
-                    if isinstance(rejection_reason, str) and rejection_reason:
-                        snapshot["basket_promotion_rejection_reason"] = rejection_reason
-                        snapshot["rejection_reason"] = rejection_reason
-                    if isinstance(rejection_fingerprint, str) and rejection_fingerprint:
-                        snapshot["basket_promotion_rejection_fingerprint"] = rejection_fingerprint
-                    snapshot["basket_promotion_rejection_item"] = copy.deepcopy(rejection_item)
-                    snapshot["basket_promotion_rejection_items"] = [copy.deepcopy(rejection_item)]
-                    provenance = snapshot.get("provenance")
-                    if isinstance(provenance, dict):
-                        if isinstance(rejection_reason, str) and rejection_reason:
-                            provenance["basket_promotion_rejection_reason"] = rejection_reason
-                            provenance["rejection_reason"] = rejection_reason
-                        if isinstance(rejection_fingerprint, str) and rejection_fingerprint:
-                            provenance["basket_promotion_rejection_fingerprint"] = rejection_fingerprint
-                        provenance["basket_promotion_rejection_item"] = copy.deepcopy(rejection_item)
-                        provenance["basket_promotion_rejection_items"] = [
-                            copy.deepcopy(rejection_item)
-                        ]
-            snapshots.append(snapshot)
-        return snapshots
-
-    def retrieval_basket_promotion_bundle(self) -> dict[str, object]:
-        """Return deterministic FTS evidence items ready for context-basket promotion."""
-
-        bundle_context = self._retrieval_bundle_context_snapshot()
-        basket_promotion_items = self.basket_promotion_items()
-        basket_promotion_rejection_items = self.basket_promotion_rejection_items()
-        basket_promotion_rejection_reasons = _unique_text_values(
-            item.get("basket_promotion_rejection_reason")
-            for item in basket_promotion_rejection_items
-        )
-        basket_promotion_count = len(basket_promotion_items)
-        basket_item_fingerprints = _basket_item_fingerprints_from_items(basket_promotion_items)
-        promotion_items: list[dict[str, object]] = []
-        basket_item_fingerprint_by_id = {
-            str(item["item_id"]): item["basket_item_fingerprint"]
-            for item in basket_promotion_items
-            if isinstance(item.get("item_id"), str)
-            and isinstance(item.get("basket_item_fingerprint"), str)
-        }
-        doc_rank_by_id = {
-            doc_hit.doc_id: doc_hit.provenance.get("doc_rank")
-            for doc_hit in self.doc_hits
-        }
-        doc_provenance_by_id = {
-            doc_hit.doc_id: doc_hit.provenance
-            for doc_hit in self.doc_hits
-        }
-        for hit in self.hits:
-            if hit.excerpt_id is None:
-                continue
-            if not self._hit_has_complete_basket_promotion_provenance(hit):
-                continue
-            basket_item_id = _basket_item_id_for_excerpt(
-                source_strategy=hit.source_strategy,
-                excerpt_id=hit.excerpt_id,
-            )
-            doc_provenance = doc_provenance_by_id.get(hit.doc_id, {})
-            doc_source_record = RetrievalService._doc_source_record_for_hit(
-                hit,
-                doc_provenance=doc_provenance,
-            )
-            promotion_item = {
-                "item_id": basket_item_id,
-                "basket_item_id": basket_item_id,
-                "item_type": "excerpt",
-                "doc_id": hit.doc_id,
-                "excerpt_id": hit.excerpt_id,
-                "title_hint": hit.title_hint,
-                "excerpt_text": hit.excerpt_text,
-                "span": copy.deepcopy(hit.span),
-                "score": hit.score,
-                "doc_rank": doc_rank_by_id.get(hit.doc_id),
-                "rank": hit.provenance.get("rank"),
-                "fts_rank": hit.provenance.get("fts_rank"),
-                "source_strategy": hit.source_strategy,
-                "retrieval_source_strategy": hit.source_strategy,
-                "basket_promotion_source": _FTS_RESULT_BASKET_PROMOTION_SOURCE,
-                "result_fingerprint": self.result_fingerprint,
-                "query_fingerprint": hit.provenance.get(
-                    "query_fingerprint",
-                    bundle_context["query_fingerprint"],
-                ),
-                "fts_match_query_fingerprint": hit.provenance.get("fts_match_query_fingerprint"),
-                "query_scope": hit.provenance.get("query_scope", bundle_context["query_scope"]),
-                "query_intent": hit.provenance.get("query_intent", bundle_context["query_intent"]),
-                "query_constraints": copy.deepcopy(bundle_context["query_constraints"]),
-                "query_constraints_fingerprint": bundle_context["query_constraints_fingerprint"],
-                "query_date_range": copy.deepcopy(
-                    hit.provenance.get("query_date_range", bundle_context["query_date_range"])
-                ),
-                "citation_status": copy.deepcopy(bundle_context["citation_status"]),
-                "retrieval_evidence_fingerprint": bundle_context["retrieval_evidence_fingerprint"],
-                "retrieval_backend": hit.provenance.get("retrieval_backend"),
-                "retrieval_mode": hit.provenance.get("retrieval_mode"),
-                "retrieval_policy": copy.deepcopy(bundle_context["retrieval_policy"]),
-                "source_hash": hit.provenance.get("source_hash"),
-                "doc_type": hit.provenance.get("doc_type"),
-                "source_type": _source_type_from_provenance(hit.provenance),
-                "doc_fingerprint": doc_provenance.get("doc_fingerprint"),
-                "doc_identity_fingerprint": hit.provenance.get("doc_identity_fingerprint"),
-                "doc_source_record": doc_source_record,
-                "doc_source_record_fingerprint": doc_source_record["doc_source_record_fingerprint"],
-                "excerpt_fingerprint": hit.provenance.get("excerpt_fingerprint"),
-                "excerpt_lookup_fingerprint": hit.provenance.get("excerpt_lookup_fingerprint"),
-                "excerpt_text_hash": hit.provenance.get("excerpt_text_hash") or hit.provenance.get("hash"),
-                "snippet": _first_optional_text(hit.provenance.get("snippet"), hit.excerpt_text),
-                "snippet_text_hash": hit.provenance.get("snippet_text_hash"),
-                "matched_terms": copy.deepcopy(hit.provenance.get("matched_terms")),
-                "match_count": hit.provenance.get("match_count"),
-                "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-            }
-            basket_item_fingerprint = basket_item_fingerprint_by_id.get(str(basket_item_id))
-            if basket_item_fingerprint is not None:
-                promotion_item["basket_item_fingerprint"] = basket_item_fingerprint
-                promotion_item["basket_item_fingerprints"] = [basket_item_fingerprint]
-            RetrievalService._with_promotion_item_fingerprint(promotion_item)
-            promotion_items.append(promotion_item)
-        promotion_item_fingerprints = _promotion_item_fingerprints_from_items(promotion_items)
-        basket_promotion_item_fingerprints = _promotion_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_rejection_fingerprints = _basket_promotion_rejection_fingerprints_from_items(
-            basket_promotion_rejection_items
-        )
-        basket_promotion_rejection_reason_counts = (
-            _basket_promotion_rejection_reason_counts_from_items(basket_promotion_rejection_items)
-        )
-        promotion_bundle_fingerprint = RetrievalService._stable_fingerprint(
-            {
-                "promotion_target": "context_basket",
-                "result_fingerprint": self.result_fingerprint,
-                "query_fingerprint": bundle_context["query_fingerprint"],
-                "retrieval_evidence_fingerprint": bundle_context["retrieval_evidence_fingerprint"],
-                "promotion_item_fingerprints": promotion_item_fingerprints,
-                "basket_promotion_item_fingerprints": basket_promotion_item_fingerprints,
-                "basket_promotion_rejection_fingerprints": basket_promotion_rejection_fingerprints,
-                "basket_promotion_rejection_reasons": basket_promotion_rejection_reasons,
-                "basket_promotion_rejection_reason_counts": basket_promotion_rejection_reason_counts,
-            }
-        )
-        return {
-            **bundle_context,
-            "promotion_target": "context_basket",
-            "basket_promotion_source": _FTS_RESULT_BASKET_PROMOTION_SOURCE,
-            "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-            "promotion_item_count": len(promotion_items),
-            "promotion_items": promotion_items,
-            "basket_promotion_items": copy.deepcopy(basket_promotion_items),
-            "basket_item_add_kwargs": _basket_item_add_kwargs_from_promotion_items(basket_promotion_items),
-            "basket_promotion_rejection_items": copy.deepcopy(basket_promotion_rejection_items),
-            "basket_promotion_rejection_count": len(basket_promotion_rejection_items),
-            "basket_promotion_rejection_reasons": basket_promotion_rejection_reasons,
-            "basket_promotion_rejection_reason_counts": basket_promotion_rejection_reason_counts,
-            "basket_promotion_count": basket_promotion_count,
-            "basket_promotion_ready": basket_promotion_count > 0,
-            "basket_item_ids": _basket_item_ids_from_items(basket_promotion_items),
-            "basket_item_fingerprints": basket_item_fingerprints,
-            "promotion_item_fingerprints": promotion_item_fingerprints,
-            "basket_promotion_item_fingerprints": basket_promotion_item_fingerprints,
-            "basket_promotion_rejection_fingerprints": basket_promotion_rejection_fingerprints,
-            "promotion_bundle_fingerprint": promotion_bundle_fingerprint,
-        }
-
-    def _query_snapshot(self) -> dict[str, object]:
-        return {
-            "query_text": self.query.query_text,
-            "scope": self.query.scope,
-            "intent": self.query.intent,
-            "constraints": RetrievalService._query_constraints_snapshot(self.query),
-            "confidentiality_profile": self.query.confidentiality_profile,
-        }
-
-    def _retrieval_policy_snapshot(self) -> dict[str, object]:
-        return copy.deepcopy(self.diagnostics["retrieval_policy"])
-
-    def _citation_status_snapshot(self) -> dict[str, object]:
-        return {
-            "required": self.query.constraints.require_citations,
-            "available": bool(self.hits),
-            "satisfied": (not self.query.constraints.require_citations) or bool(self.hits),
-            "doc_count": len(self.doc_hits),
-            "excerpt_count": len(self.hits),
-        }
-
-    def _doc_citation_snapshots(self) -> list[dict[str, object]]:
-        return [
-            {
-                "doc_id": doc_hit.doc_id,
-                "doc_type": doc_hit.provenance.get("doc_type"),
-                "title_hint": doc_hit.title_hint,
-                "source_hash": doc_hit.source_hash,
-                "doc_fingerprint": doc_hit.provenance.get("doc_fingerprint"),
-                "doc_identity_fingerprint": doc_hit.provenance.get("doc_identity_fingerprint"),
-                "query_fingerprint": self.diagnostics["query_fingerprint"],
-                "result_fingerprint": self.result_fingerprint,
-                "doc_rank": doc_hit.provenance.get("doc_rank"),
-                "top_excerpt_id": doc_hit.top_excerpt_id,
-                "top_basket_item_id": doc_hit.provenance.get("top_basket_item_id"),
-                "top_excerpt_fingerprint": doc_hit.provenance.get("top_excerpt_fingerprint"),
-                "top_excerpt_lookup_fingerprint": doc_hit.provenance.get("top_excerpt_lookup_fingerprint"),
-                "top_excerpt_text_hash": doc_hit.provenance.get("top_excerpt_text_hash"),
-                "top_excerpt_span": doc_hit.provenance.get("top_excerpt_span"),
-                "top_matched_terms": doc_hit.provenance.get("top_matched_terms"),
-                "top_match_count": doc_hit.provenance.get("top_match_count"),
-                "retrieval_backend": doc_hit.provenance.get("retrieval_backend"),
-                "retrieval_mode": doc_hit.provenance.get("retrieval_mode"),
-                "source_strategy": doc_hit.provenance.get("source_strategy"),
-                "retrieval_source_strategy": doc_hit.provenance.get(
-                    "retrieval_source_strategy",
-                    doc_hit.provenance.get("source_strategy"),
-                ),
-            }
-            for doc_hit in self.doc_hits
-        ]
-
-    def _excerpt_citation_snapshots(self) -> list[dict[str, object]]:
-        doc_rank_by_id = {
-            doc_hit.doc_id: doc_hit.provenance.get("doc_rank")
-            for doc_hit in self.doc_hits
-        }
-        return [
-            {
-                "doc_id": hit.doc_id,
-                "excerpt_id": hit.excerpt_id,
-                "basket_item_id": _basket_item_id_for_excerpt(
-                    source_strategy=hit.provenance.get("source_strategy", hit.source_strategy),
-                    excerpt_id=hit.excerpt_id,
-                ),
-                "doc_type": hit.provenance.get("doc_type"),
-                "source_hash": hit.provenance.get("source_hash"),
-                "doc_identity_fingerprint": hit.provenance.get("doc_identity_fingerprint"),
-                "excerpt_fingerprint": hit.provenance.get("excerpt_fingerprint"),
-                "excerpt_lookup_fingerprint": hit.provenance.get("excerpt_lookup_fingerprint"),
-                "excerpt_text_hash": hit.provenance.get("excerpt_text_hash") or hit.provenance.get("hash"),
-                "query_fingerprint": self.diagnostics["query_fingerprint"],
-                "result_fingerprint": self.result_fingerprint,
-                "doc_rank": doc_rank_by_id.get(hit.doc_id),
-                "match_count": hit.provenance.get("match_count"),
-                "matched_terms": hit.provenance.get("matched_terms"),
-                "fts_rank": hit.provenance.get("fts_rank"),
-                "rank": hit.provenance.get("rank"),
-                "span": hit.provenance.get("span"),
-                "source_strategy": hit.provenance.get("source_strategy"),
-                "retrieval_source_strategy": hit.provenance.get(
-                    "retrieval_source_strategy",
-                    hit.provenance.get("source_strategy"),
-                ),
-                "retrieval_backend": hit.provenance.get("retrieval_backend"),
-                "retrieval_mode": hit.provenance.get("retrieval_mode"),
-            }
-            for hit in self.hits
-            if hit.excerpt_id is not None
-        ]
-
-    def _retrieval_summary_snapshot(
-        self,
-        *,
-        retrieval_policy: dict[str, object],
-        citation_status: dict[str, object],
-    ) -> dict[str, object]:
-        basket_promotion_items = self.basket_promotion_items()
-        basket_promotion_count = len(basket_promotion_items)
-        basket_item_fingerprints = _basket_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_item_fingerprints = _promotion_item_fingerprints_from_items(basket_promotion_items)
-        doc_fingerprints = _present_text_values(doc_hit.provenance.get("doc_fingerprint") for doc_hit in self.doc_hits)
-        doc_identity_fingerprints = _present_text_values(
-            doc_hit.provenance.get("doc_identity_fingerprint") for doc_hit in self.doc_hits
-        )
-        doc_source_record_fingerprints = _present_text_values(
-            doc_hit.provenance.get("doc_source_record_fingerprint") for doc_hit in self.doc_hits
-        )
-        top_excerpt_fingerprints = _present_text_values(
-            doc_hit.provenance.get("top_excerpt_fingerprint") for doc_hit in self.doc_hits
-        )
-        top_basket_item_ids = _present_text_values(
-            doc_hit.provenance.get("top_basket_item_id") for doc_hit in self.doc_hits
-        )
-        top_excerpt_lookup_fingerprints = _present_text_values(
-            doc_hit.provenance.get("top_excerpt_lookup_fingerprint")
-            for doc_hit in self.doc_hits
-        )
-        top_excerpt_text_hashes = _present_text_values(
-            doc_hit.provenance.get("top_excerpt_text_hash") for doc_hit in self.doc_hits
-        )
-        excerpt_fingerprints = _present_text_values(
-            hit.provenance.get("excerpt_fingerprint") for hit in self.hits if hit.excerpt_id is not None
-        )
-        excerpt_lookup_fingerprints = _present_text_values(
-            hit.provenance.get("excerpt_lookup_fingerprint")
-            for hit in self.hits
-            if hit.excerpt_id is not None
-        )
-        excerpt_text_hashes = _present_text_values(
-            hit.provenance.get("excerpt_text_hash") or hit.provenance.get("hash")
-            for hit in self.hits
-            if hit.excerpt_id is not None
-        )
-        return {
-            "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-            "query_fingerprint": self.diagnostics["query_fingerprint"],
-            "fts_match_query_fingerprint": self.diagnostics["fts_match_query_fingerprint"],
-            "result_fingerprint": self.result_fingerprint,
-            "retrieval_backend": self.diagnostics["retrieval_backend"],
-            "retrieval_mode": self.diagnostics["retrieval_mode"],
-            "retrieval_policy": copy.deepcopy(retrieval_policy),
-            "doc_count": len(self.doc_hits),
-            "excerpt_count": len(self.hits),
-            "basket_promotion_count": basket_promotion_count,
-            "basket_promotion_ready": basket_promotion_count > 0,
-            "basket_item_ids": _basket_item_ids_from_items(basket_promotion_items),
-            "basket_item_fingerprints": basket_item_fingerprints,
-            "basket_promotion_item_fingerprints": basket_promotion_item_fingerprints,
-            "doc_ids": [doc_hit.doc_id for doc_hit in self.doc_hits],
-            "doc_fingerprints": doc_fingerprints,
-            "doc_identity_fingerprints": doc_identity_fingerprints,
-            "doc_source_record_fingerprints": doc_source_record_fingerprints,
-            "excerpt_ids": [hit.excerpt_id for hit in self.hits if hit.excerpt_id is not None],
-            "excerpt_fingerprints": excerpt_fingerprints,
-            "excerpt_lookup_fingerprints": excerpt_lookup_fingerprints,
-            "excerpt_text_hashes": excerpt_text_hashes,
-            "top_excerpt_fingerprints": top_excerpt_fingerprints,
-            "top_basket_item_ids": top_basket_item_ids,
-            "top_excerpt_lookup_fingerprints": top_excerpt_lookup_fingerprints,
-            "top_excerpt_text_hashes": top_excerpt_text_hashes,
-            "primary_doc_id": self.doc_hits[0].doc_id if self.doc_hits else None,
-            "primary_excerpt_id": self.hits[0].excerpt_id if self.hits else None,
-            "primary_basket_item_id": self.hits[0].as_dict().get("basket_item_id") if self.hits else None,
-            "primary_doc_fingerprint": self.doc_hits[0].provenance.get("doc_fingerprint") if self.doc_hits else None,
-            "primary_doc_identity_fingerprint": self.doc_hits[0].provenance.get("doc_identity_fingerprint")
-            if self.doc_hits
-            else None,
-            "primary_doc_source_record_fingerprint": (
-                self.doc_hits[0].provenance.get("doc_source_record_fingerprint")
-                if self.doc_hits
-                else None
-            ),
-            "primary_excerpt_fingerprint": self.hits[0].provenance.get("excerpt_fingerprint") if self.hits else None,
-            "primary_excerpt_lookup_fingerprint": (
-                self.hits[0].provenance.get("excerpt_lookup_fingerprint") if self.hits else None
-            ),
-            "primary_excerpt_text_hash": (
-                self.hits[0].provenance.get("excerpt_text_hash") or self.hits[0].provenance.get("hash")
-                if self.hits
-                else None
-            ),
-            "doc_hits_fingerprint": self.diagnostics["doc_hits_fingerprint"],
-            "excerpt_hits_fingerprint": self.diagnostics["excerpt_hits_fingerprint"],
-            "active_strategy_ids": list(self.diagnostics["active_strategy_ids"]),
-            "deferred_strategy_ids": list(self.diagnostics["deferred_strategy_ids"]),
-            "citation_status": citation_status,
-            "retrieval_evidence_fingerprint": self.evidence.get("retrieval_evidence_fingerprint"),
-        }
-
-    def _retrieval_provenance_snapshot(
-        self,
-        *,
-        citation_bundle: dict[str, object],
-        citation_status: dict[str, object],
-        retrieval_policy: dict[str, object],
-    ) -> dict[str, object]:
-        primary_doc_hit = self.doc_hits[0] if self.doc_hits else None
-        primary_excerpt_hit = self.hits[0] if self.hits else None
-        basket_promotion_items = self.basket_promotion_items()
-        basket_promotion_count = len(basket_promotion_items)
-        basket_item_fingerprints = _basket_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_item_fingerprints = _promotion_item_fingerprints_from_items(basket_promotion_items)
-        doc_source_record_fingerprints = _present_text_values(
-            doc_hit.provenance.get("doc_source_record_fingerprint") for doc_hit in self.doc_hits
-        )
-        return {
-            "query_fingerprint": self.diagnostics["query_fingerprint"],
-            "query_scope": self.query.scope,
-            "query_intent": self.query.intent,
-            "query_constraints": RetrievalService._query_constraints_snapshot(self.query),
-            "query_date_range": (
-                list(self.query.constraints.date_range)
-                if self.query.constraints.date_range is not None
-                else None
-            ),
-            "result_fingerprint": self.result_fingerprint,
-            "retrieval_backend": self.diagnostics["retrieval_backend"],
-            "retrieval_mode": self.diagnostics["retrieval_mode"],
-            "retrieval_policy": retrieval_policy,
-            "active_strategy_ids": list(self.diagnostics["active_strategy_ids"]),
-            "deferred_strategy_ids": list(self.diagnostics["deferred_strategy_ids"]),
-            "doc_hits_fingerprint": self.diagnostics["doc_hits_fingerprint"],
-            "excerpt_hits_fingerprint": self.diagnostics["excerpt_hits_fingerprint"],
-            "candidate_doc_count": self.diagnostics.get("candidate_doc_count"),
-            "candidate_resolution": copy.deepcopy(self.diagnostics.get("candidate_resolution")),
-            "fts_shortlist_doc_ids": list(self.diagnostics.get("fts_shortlist_doc_ids", [])),
-            "primary_doc_id": primary_doc_hit.doc_id if primary_doc_hit is not None else None,
-            "primary_doc_fingerprint": primary_doc_hit.provenance.get("doc_fingerprint") if primary_doc_hit is not None else None,
-            "primary_doc_identity_fingerprint": primary_doc_hit.provenance.get("doc_identity_fingerprint")
-            if primary_doc_hit is not None
-            else None,
-            "primary_doc_source_record_fingerprint": (
-                primary_doc_hit.provenance.get("doc_source_record_fingerprint")
-                if primary_doc_hit is not None
-                else None
-            ),
-            "doc_source_record_fingerprints": doc_source_record_fingerprints,
-            "primary_excerpt_id": primary_excerpt_hit.excerpt_id if primary_excerpt_hit is not None else None,
-            "primary_basket_item_id": (
-                primary_excerpt_hit.as_dict().get("basket_item_id")
-                if primary_excerpt_hit is not None
-                else None
-            ),
-            "top_basket_item_ids": _present_text_values(
-                doc_hit.provenance.get("top_basket_item_id")
-                for doc_hit in self.doc_hits
-            ),
-            "primary_excerpt_fingerprint": primary_excerpt_hit.provenance.get("excerpt_fingerprint")
-            if primary_excerpt_hit is not None
-            else None,
-            "primary_excerpt_lookup_fingerprint": (
-                primary_excerpt_hit.provenance.get("excerpt_lookup_fingerprint")
-                if primary_excerpt_hit is not None
-                else None
-            ),
-            "primary_excerpt_text_hash": (
-                primary_excerpt_hit.provenance.get("excerpt_text_hash") or primary_excerpt_hit.provenance.get("hash")
-                if primary_excerpt_hit is not None
-                else None
-            ),
-            "basket_promotion_count": basket_promotion_count,
-            "basket_promotion_ready": basket_promotion_count > 0,
-            "basket_item_ids": _basket_item_ids_from_items(basket_promotion_items),
-            "basket_item_fingerprints": basket_item_fingerprints,
-            "basket_promotion_item_fingerprints": basket_promotion_item_fingerprints,
-            "citation_status": citation_status,
-            "retrieval_evidence_fingerprint": self.evidence.get("retrieval_evidence_fingerprint"),
-            "doc_count": citation_bundle["doc_count"],
-            "excerpt_count": citation_bundle["excerpt_count"],
-            "doc_citations": citation_bundle["doc_citations"],
-            "excerpt_citations": citation_bundle["excerpt_citations"],
-        }
-
-    def _retrieval_bundle_context_snapshot(self) -> dict[str, object]:
-        """Return the shared retrieval snapshot fields used by doc and excerpt bundles."""
-
-        query_date_range = (
-            list(self.query.constraints.date_range)
-            if self.query.constraints.date_range is not None
-            else None
-        )
-        citation_bundle = self.citation_bundle()
-        citation_status = dict(citation_bundle["citation_status"])
-        retrieval_policy = self._retrieval_policy_snapshot()
-        retrieval_provenance = self._retrieval_provenance_snapshot(
-            citation_bundle=citation_bundle,
-            citation_status=citation_status,
-            retrieval_policy=retrieval_policy,
-        )
-        query_constraints = RetrievalService._query_constraints_snapshot(self.query)
-        return {
-            "result_fingerprint": self.result_fingerprint,
-            "query_fingerprint": self.diagnostics["query_fingerprint"],
-            "query_scope": self.query.scope,
-            "query_intent": self.query.intent,
-            "query_constraints": query_constraints,
-            "query_constraints_fingerprint": RetrievalService._stable_fingerprint(query_constraints),
-            "query_date_range": query_date_range,
-            "retrieval_backend": self.diagnostics["retrieval_backend"],
-            "retrieval_mode": self.diagnostics["retrieval_mode"],
-            "retrieval_policy": copy.deepcopy(retrieval_policy),
-            "active_strategy_ids": list(self.diagnostics["active_strategy_ids"]),
-            "deferred_strategy_ids": list(self.diagnostics["deferred_strategy_ids"]),
-            "citation_status": citation_status,
-            "retrieval_evidence_fingerprint": self.evidence.get("retrieval_evidence_fingerprint"),
-            # Keep the citation bundle inline so doc/excerpt snapshots remain
-            # self-contained for downstream drafting and patching flows.
-            "retrieval_citation_bundle": copy.deepcopy(citation_bundle),
-            "retrieval_manifest": copy.deepcopy(self.diagnostics["retrieval_manifest"]),
-            "retrieval_provenance": copy.deepcopy(retrieval_provenance),
-            "retrieval_evidence": copy.deepcopy(self.evidence),
-        }
-
-    def _retrieval_source_bundle_snapshot(
-        self,
-        *,
-        query: dict[str, object] | None = None,
-        retrieval_policy: dict[str, object] | None = None,
-        citation_bundle: dict[str, object] | None = None,
-        citation_status: dict[str, object] | None = None,
-        retrieval_summary: dict[str, object] | None = None,
-        retrieval_basket_promotion_bundle: dict[str, object] | None = None,
-    ) -> dict[str, object]:
-        query_snapshot = query if query is not None else self._query_snapshot()
-        retrieval_policy_snapshot = retrieval_policy if retrieval_policy is not None else self._retrieval_policy_snapshot()
-        citation_bundle_snapshot = citation_bundle if citation_bundle is not None else self.citation_bundle()
-        citation_status_snapshot = citation_status if citation_status is not None else self._citation_status_snapshot()
-        retrieval_summary_snapshot = (
-            retrieval_summary
-            if retrieval_summary is not None
-            else self._retrieval_summary_snapshot(
-                retrieval_policy=retrieval_policy_snapshot,
-                citation_status=citation_status_snapshot,
-            )
-        )
-        basket_promotion_items = self.basket_promotion_items()
-        basket_promotion_count = len(basket_promotion_items)
-        basket_item_fingerprints = _basket_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_item_fingerprints = _promotion_item_fingerprints_from_items(basket_promotion_items)
-        basket_promotion_bundle_snapshot = (
-            retrieval_basket_promotion_bundle
-            if retrieval_basket_promotion_bundle is not None
-            else self.retrieval_basket_promotion_bundle()
-        )
-        basket_promotion_rejection_items = copy.deepcopy(
-            basket_promotion_bundle_snapshot.get("basket_promotion_rejection_items", [])
-        )
-        basket_promotion_rejection_reasons = _unique_text_values(
-            item.get("basket_promotion_rejection_reason")
-            for item in basket_promotion_rejection_items
-            if isinstance(item, dict)
-        )
-        basket_promotion_rejection_fingerprints = _basket_promotion_rejection_fingerprints_from_items(
-            basket_promotion_rejection_items
-        )
-        basket_promotion_rejection_reason_counts = (
-            _basket_promotion_rejection_reason_counts_from_items(basket_promotion_rejection_items)
-        )
-        source_bundle = {
-            "result_fingerprint": self.result_fingerprint,
-            "query_fingerprint": self.diagnostics["query_fingerprint"],
-            "fts_match_query_fingerprint": self.diagnostics["fts_match_query_fingerprint"],
-            "query": query_snapshot,
-            "policy": copy.deepcopy(retrieval_policy_snapshot),
-            "retrieval_backend": self.diagnostics["retrieval_backend"],
-            "retrieval_mode": self.diagnostics["retrieval_mode"],
-            "citation_status": copy.deepcopy(citation_status_snapshot),
-            "retrieval_evidence_fingerprint": self.evidence.get("retrieval_evidence_fingerprint"),
-            "retrieval_citation_bundle": copy.deepcopy(citation_bundle_snapshot),
-            "retrieval_summary": retrieval_summary_snapshot,
-            "retrieval_doc_bundle": copy.deepcopy(self.retrieval_doc_bundle()),
-            "retrieval_excerpt_bundle": copy.deepcopy(self.retrieval_excerpt_bundle()),
-            "doc_hits": [doc_hit.as_dict() for doc_hit in self.doc_hits],
-            "excerpt_hits": self._excerpt_hit_snapshots(),
-            "retrieval_manifest": copy.deepcopy(self.diagnostics["retrieval_manifest"]),
-            "retrieval_evidence": copy.deepcopy(self.evidence),
-            "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-            "basket_promotion_items": copy.deepcopy(basket_promotion_items),
-            "basket_item_add_kwargs": _basket_item_add_kwargs_from_promotion_items(
-                basket_promotion_items
-            ),
-            "basket_promotion_rejection_items": basket_promotion_rejection_items,
-            "basket_promotion_rejection_count": len(basket_promotion_rejection_items),
-            "basket_promotion_rejection_reasons": basket_promotion_rejection_reasons,
-            "basket_promotion_rejection_reason_counts": basket_promotion_rejection_reason_counts,
-            "basket_promotion_count": basket_promotion_count,
-            "basket_promotion_ready": basket_promotion_count > 0,
-            "basket_item_ids": _basket_item_ids_from_items(basket_promotion_items),
-            "basket_item_fingerprints": basket_item_fingerprints,
-            "basket_promotion_item_fingerprints": basket_promotion_item_fingerprints,
-            "basket_promotion_rejection_fingerprints": basket_promotion_rejection_fingerprints,
-            "retrieval_provenance": copy.deepcopy(
-                self._retrieval_provenance_snapshot(
-                    citation_bundle=citation_bundle_snapshot,
-                    citation_status=citation_status_snapshot,
-                    retrieval_policy=retrieval_policy_snapshot,
-                )
-            ),
-            "retrieval_basket_promotion_bundle": copy.deepcopy(basket_promotion_bundle_snapshot),
-        }
-        # Fingerprint the source snapshot itself so copies can be verified deterministically.
-        source_bundle["source_bundle_fingerprint"] = RetrievalService._stable_fingerprint(
-            {key: value for key, value in source_bundle.items() if key != "source_bundle_fingerprint"}
-        )
-        return source_bundle
+_RankedHit = TypeVar("_RankedHit", RetrievalHit, RetrievalDocHit)
 
 
 class RetrievalService:
-    demo_path_steps: ClassVar[tuple[str, ...]] = RETRIEVAL_DEMO_PATH_STEPS
+    # Score distance within which an exact keyword hit is preferred over an
+    # overlapping vector hit; tests narrow it per instance.
+    exact_score_close_threshold: float = _HYBRID_EXACT_FTS_SCORE_CLOSE_DELTA
 
-    def __init__(self, vault_root: Path, *, audit_log: AuditLog, now_fn=None) -> None:
+    # The fingerprint and query-text helpers live in ``retrieval.fingerprints``;
+    # these names remain for callers outside this module (the application and
+    # tests).
+    _basket_item_fingerprint = staticmethod(_fp.basket_item_fingerprint)
+    _build_doc_identity_fingerprint = staticmethod(_fp.build_doc_identity_fingerprint)
+    _build_excerpt_fingerprint = staticmethod(_fp.build_excerpt_fingerprint)
+    _build_excerpt_lookup_fingerprint = staticmethod(_fp.build_excerpt_lookup_fingerprint)
+    _build_lookup_doc_fingerprint = staticmethod(_fp.build_lookup_doc_fingerprint)
+    _canonicalize_span = staticmethod(_fp.canonicalize_span)
+    _matched_query_terms = staticmethod(_fp.matched_query_terms)
+    _normalized_query_text = staticmethod(_fp.normalized_query_text)
+    _query_terms = staticmethod(_fp.query_terms)
+    _stable_fingerprint = staticmethod(_fp.stable_fingerprint)
+    # The query snapshot helpers live in ``retrieval.models``.
+    _query_constraints_snapshot = staticmethod(_query_constraints_snapshot)
+    _query_fingerprint = staticmethod(_query_fingerprint)
+    # The document source record and promotion item helpers live in
+    # ``retrieval.promotion``.
+    _doc_source_record_from_values = staticmethod(_promotion._doc_source_record_from_values)
+    _doc_source_record_for_hit = staticmethod(_promotion._doc_source_record_for_hit)
+    _doc_source_record_from_excerpt_citation = staticmethod(_promotion._doc_source_record_from_excerpt_citation)
+    _with_basket_item_fingerprint = staticmethod(_promotion._with_basket_item_fingerprint)
+    _with_promotion_item_fingerprint = staticmethod(_promotion._with_promotion_item_fingerprint)
+    # The hybrid merge and ranking live in ``retrieval.hybrid``. The merge
+    # takes the service and is bound here as a method.
+    _normalize_strategy_hit_score = staticmethod(_hybrid._normalize_strategy_hit_score)
+    _hit_has_exact_match = staticmethod(_hybrid._hit_has_exact_match)
+    _hit_section_identity = staticmethod(_hybrid._hit_section_identity)
+    _hit_page_number = staticmethod(_hybrid._hit_page_number)
+    _hit_reading_order = staticmethod(_hybrid._hit_reading_order)
+    _ranking_sort_key = staticmethod(_hybrid._ranking_sort_key)
+    _deduped_hit_index = staticmethod(_hybrid._deduped_hit_index)
+    _source_rank_from_provenance = staticmethod(_hybrid._source_rank_from_provenance)
+    _hybrid_overlap_source_evidence = staticmethod(_hybrid._hybrid_overlap_source_evidence)
+    _should_prefer_overlapping_fts_hit = staticmethod(_hybrid._should_prefer_overlapping_fts_hit)
+    _with_overlap_dedupe_provenance = staticmethod(_hybrid._with_overlap_dedupe_provenance)
+    _interleave_ranked = staticmethod(_hybrid._interleave_ranked)
+    _with_final_output_ranks = staticmethod(_hybrid._with_final_output_ranks)
+    _with_run_provenance = staticmethod(_hybrid._with_run_provenance)
+    _strategy_run_summary = staticmethod(_hybrid._strategy_run_summary)
+    _hybrid_dedupe_summary = staticmethod(_hybrid._hybrid_dedupe_summary)
+    _merge_hits = _hybrid._merge_hits
+    # The excerpt lookup's payload normaliser lives in ``retrieval.excerpt_lookup``;
+    # its functions that read service state are bound here as methods.
+    _normalize_excerpt_payload = _excerpt_lookup._normalize_excerpt_payload
+    _excerpt_lookup_basket_promotion_item = _excerpt_lookup._excerpt_lookup_basket_promotion_item
+    _excerpt_lookup_basket_promotion_bundle = staticmethod(_excerpt_lookup._excerpt_lookup_basket_promotion_bundle)
+
+    # The canonical store that holds the documents, when there is one; see
+    # __init__.  Without one the cache's own records are the only authority.
+    document_authority: DocumentAuthority | None = None
+    _source_bindings: Callable[[], Mapping[str, tuple[str, str]]] | None = None
+    _retired_source_bindings: Callable[[Mapping[str, str]], Mapping[str, tuple[str, str]]] | None = None
+
+    def __init__(
+        self,
+        vault_root: Path,
+        *,
+        audit_log: AuditLog,
+        now_fn=None,
+        vector_strategy: SemanticSearchStrategy | None = None,
+        document_authority: DocumentAuthority | None = None,
+        cache_storage: RetrievalCacheStorage | None = None,
+        source_bindings: Callable[[], Mapping[str, tuple[str, str]]] | None = None,
+        retired_source_bindings: Callable[[Mapping[str, str]], Mapping[str, tuple[str, str]]] | None = None,
+    ) -> None:
+        # The semantic strategy hybrid retrieval asks; without one, retrieval
+        # is keyword-only.  The product's TrustRetrievalService passes its
+        # TrustVectorStrategy; tests pass a scripted one.
+        self.vector_strategy = vector_strategy
+        # The canonical store the documents live in.  With one, indexing reads
+        # a document's text from it, and search, lookup and the candidate list
+        # leave out what it no longer holds as active (_withheld_from_retrieval).
+        # The product's TrustRetrievalService passes its project store's.
+        self.document_authority = document_authority
+        self._source_bindings = source_bindings
+        self._retired_source_bindings = retired_source_bindings
         self._root = vault_root / _RETRIEVAL_DIR
-        self._root.mkdir(parents=True, exist_ok=True)
-        (self._root / _DOC_BLOBS).mkdir(exist_ok=True)
+        _ensure_private_directory(self._root)
+        # Where the cache's metadata and keyword index are kept, and the key
+        # the metadata is encrypted under.  Without one the cache lives in
+        # memory with this instance (MemoryCacheStorage); the product's
+        # TrustRetrievalService keeps it with its project.
+        self.cache_storage = cache_storage if cache_storage is not None else MemoryCacheStorage(self._root)
         self._audit = audit_log
-        self._vault_root = vault_root
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
-        self._key = self._load_or_create_key()
-        self._docindex: DocIndexService | None = None
+        self._key: bytes | None = self.cache_storage.cache_key()
         self._fts = FTSStrategy(self._run_fts_hits)
         self._retrieval_policy = FTS_FIRST_POLICY
 
     def add_or_update_document(
         self,
-        *,
         doc_id: str,
         doc_type: str,
         text: str,
         title_hint: str | None = None,
+        metadata: dict[str, object] | None = None,
+        *,
+        content_updated_at: str | None = None,
     ) -> None:
+        """Index a document's content.
+
+        Without a document authority, ``text`` is indexed as given
+        (_index_document_content).  With one, the authority's current version
+        of the active document labelled ``doc_id`` is indexed instead and
+        ``text`` and ``content_updated_at`` are not used: the version's
+        content, its version id (as ``doc_version``) and the time the store
+        recorded it, which is the document's date also for a cache built
+        from scratch (an unchanged save adds no version).  The document is
+        then recorded as current, because the store, not a retired cache row
+        under the same name, decides whether it is active.  A label the cache
+        cannot hold unchanged, or one no active document has, is not indexed.
+        """
+        authority = self.document_authority
+        if authority is None:
+            self._index_document_content(
+                doc_id, doc_type, text, title_hint, metadata, content_updated_at=content_updated_at
+            )
+            return
+        if not self._label_is_representable(doc_id):
+            logger.warning("A document label the search index cannot hold was left out of search")
+            return
+        snapshot = authority.current_version(doc_id)
+        if snapshot is None:
+            return
+        created_at = snapshot.get("created_at")
+        self._index_document_content(
+            doc_id,
+            doc_type,
+            snapshot["content"],
+            title_hint,
+            {**(metadata or {}), "doc_version": snapshot["version_id"]},
+            content_updated_at=created_at if isinstance(created_at, str) else None,
+            source_binding=snapshot.get("source_binding"),
+        )
+        self.mark_document_lifecycle(doc_id, "current")
+
+    def _index_document_content(
+        self,
+        doc_id: str,
+        doc_type: str,
+        text: str,
+        title_hint: str | None = None,
+        metadata: Mapping[str, object] | None = None,
+        *,
+        content_updated_at: str | None = None,
+        source_binding: str | None = None,
+    ) -> None:
+        """Persist document content without implicitly restoring its lifecycle.
+
+        Re-indexing an existing document must not make trashed or logically
+        deleted content visible again.  Callers that intend to restore a
+        document must record that explicit lifecycle transition separately.
+
+        ``content_updated_at`` is the ISO timestamp at which a canonical store
+        recorded this content.  When given, it is the document's date for a
+        date-range constraint; otherwise the date is the time the cache first
+        saw this content.
+        """
+        normalized_doc_id = self._normalize_and_validate_doc_id(doc_id)
         normalized_doc_type = _required_compact_text(doc_type, field_name="doc_type").casefold()
         content = text.encode("utf-8")
         source_hash = hashlib.sha256(content).hexdigest()
-        blob_path = self._root / _DOC_BLOBS / f"{doc_id}.enc"
-        blob_path.parent.mkdir(parents=True, exist_ok=True)
-        blob_path.write_bytes(encrypt_bytes(content, self._key))
+        # Keep the metadata, lifecycle state, and FTS update in one
+        # interprocess transaction.  In particular, metadata must be loaded
+        # only after acquiring this lock: merging a stale pre-lock snapshot can
+        # discard another writer's document record or lifecycle transition.
+        # No copy of the document's text is kept beside the keyword rows.
+        with self._document_update_transaction():
+            meta = self._load_doc_meta()
+            existing_meta = meta.get(normalized_doc_id)
+            lifecycle_status = (
+                self._doc_lifecycle_status(existing_meta)
+                if existing_meta is not None
+                else _DEFAULT_DOC_LIFECYCLE_STATUS
+            )
+            updated_meta = {
+                "doc_id": normalized_doc_id,
+                "doc_type": normalized_doc_type,
+                "title_hint": title_hint,
+                "source_hash": source_hash,
+                "size_bytes": len(content),
+                "lifecycle_status": lifecycle_status,
+                "updated_at": self._now_fn().isoformat(),
+            }
+            retracted_doc_ref_keys: set[str] = set()
+            if metadata:
+                for ref_key in _RECOGNIZED_DOC_REF_KEYS:
+                    if ref_key in metadata:
+                        ref_text = _optional_ref_text(metadata[ref_key])
+                        if ref_text is not None:
+                            updated_meta[ref_key] = ref_text
+                        else:
+                            retracted_doc_ref_keys.add(ref_key)
 
-        meta = self._load_doc_meta()
-        meta[doc_id] = {
-            "doc_id": doc_id,
-            "doc_type": normalized_doc_type,
-            "title_hint": title_hint,
-            "source_hash": source_hash,
-            "size_bytes": len(content),
-            "updated_at": self._now_fn().isoformat(),
-        }
-        self._write_encrypted_json(self._root / _DOC_META_FILE, meta)
-        self._upsert_fts_entries(doc_id=doc_id, doc_type=normalized_doc_type, title_hint=title_hint, text=text)
-        self._fts.clear_cache()
+                if "excerpt_refs" in metadata:
+                    raw_excerpt_refs = metadata["excerpt_refs"]
+                    if raw_excerpt_refs is None or (isinstance(raw_excerpt_refs, dict) and not raw_excerpt_refs):
+                        updated_meta["excerpt_refs"] = {}
+                    elif isinstance(raw_excerpt_refs, dict):
+                        clean_excerpt_refs: dict[str, dict[str, str]] = {}
+                        for exc_id, exc_dict in raw_excerpt_refs.items():
+                            if isinstance(exc_id, str) and exc_id.strip() and isinstance(exc_dict, dict):
+                                clean_dict: dict[str, str] = {}
+                                for inner_key in _RECOGNIZED_DOC_REF_KEYS:
+                                    inner_text = _optional_ref_text(exc_dict.get(inner_key))
+                                    if inner_text is not None:
+                                        clean_dict[inner_key] = inner_text
+                                clean_excerpt_refs[exc_id.strip()] = clean_dict
+                        updated_meta["excerpt_refs"] = clean_excerpt_refs
 
-    def build_pageindex(self, *, doc_id: str, options: DocIndexBuildOptions | None = None) -> str:
-        from exegesis_engine.docindex.service import DocIndexBuildOptions as _DocIndexBuildOptions
-        from exegesis_engine.docindex.service import DocIndexService as _DocIndexService
+            if existing_meta is not None and existing_meta.get("source_hash") == source_hash:
+                # Re-indexing unchanged content (as every project open does)
+                # keeps the time the cache last saw the content change, which
+                # is what a date-range constraint compares against.
+                if isinstance(existing_meta.get("updated_at"), str) and existing_meta["updated_at"]:
+                    updated_meta["updated_at"] = existing_meta["updated_at"]
+                for ref_key in _RECOGNIZED_DOC_REF_KEYS:
+                    if (
+                        ref_key not in updated_meta
+                        and ref_key not in retracted_doc_ref_keys
+                        and ref_key in existing_meta
+                    ):
+                        ref_text = _optional_ref_text(existing_meta[ref_key])
+                        if ref_text is not None:
+                            updated_meta[ref_key] = ref_text
 
-        if self._docindex is None:
-            self._docindex = _DocIndexService(self._vault_root, audit_log=self._audit, now_fn=self._now_fn)
-        source = self._read_doc_text(doc_id)
-        build_opts = options if options is not None else _DocIndexBuildOptions()
-        job = self._docindex.build(doc_id, source.encode("utf-8"), build_opts)
-        return job.status
+                if "excerpt_refs" not in updated_meta:
+                    if metadata is None or "excerpt_refs" not in metadata:
+                        if isinstance(existing_meta.get("excerpt_refs"), dict):
+                            updated_meta["excerpt_refs"] = copy.deepcopy(existing_meta["excerpt_refs"])
+            if existing_meta is not None:
+                for lifecycle_key in _LIFECYCLE_TRANSITION_KEYS:
+                    if isinstance(existing_meta.get(lifecycle_key), str):
+                        updated_meta[lifecycle_key] = existing_meta[lifecycle_key]
+            if (
+                isinstance(content_updated_at, str)
+                and content_updated_at
+                and self._parse_date_value(content_updated_at) is not None
+            ):
+                # The canonical store's own time for this content outranks any
+                # time the cache observed, including a date an earlier build
+                # of the cache stamped at indexing time.
+                updated_meta["updated_at"] = content_updated_at
+            if source_binding is not None:
+                updated_meta["source_binding"] = source_binding
+            meta[normalized_doc_id] = updated_meta
+            self._write_encrypted_json(self._root / _DOC_META_FILE, meta)
+            self._upsert_fts_entries(
+                doc_id=normalized_doc_id, doc_type=normalized_doc_type, title_hint=title_hint,
+                text=text, source_binding=source_binding,
+            )
+            self._fts.clear_cache()
+
+    def mark_document_lifecycle(self, doc_id: str, lifecycle_status: str) -> None:
+        """Record document lifecycle state used by normal retrieval filtering."""
+
+        normalized_doc_id = self._normalize_and_validate_doc_id(doc_id)
+        normalized_status = _normalize_lifecycle_status(lifecycle_status)
+        with self._document_update_transaction():
+            meta = self._load_doc_meta()
+            if normalized_doc_id not in meta:
+                raise KeyError("unknown doc_id")
+            existing_meta = meta[normalized_doc_id]
+            previous_status = self._doc_lifecycle_status(existing_meta)
+            # A repeated lifecycle command must not replace the transition
+            # provenance that explains how this document entered its current
+            # state, nor append a misleading second transition audit event.
+            if previous_status == normalized_status:
+                return
+            updated_at = self._now_fn().isoformat()
+            transition = {
+                "doc_id": normalized_doc_id,
+                "previous_lifecycle_status": previous_status,
+                "lifecycle_status": normalized_status,
+                "source_hash": self._doc_source_hash(normalized_doc_id, doc_meta=existing_meta),
+                "lifecycle_updated_at": updated_at,
+            }
+            transition_fingerprint = _fp.stable_fingerprint(transition)
+            meta[normalized_doc_id] = {
+                **existing_meta,
+                "lifecycle_status": normalized_status,
+                "lifecycle_updated_at": updated_at,
+                "lifecycle_transition_fingerprint": transition_fingerprint,
+                "lifecycle_transition_source_hash": transition["source_hash"],
+                "lifecycle_previous_status": previous_status,
+            }
+            self._write_encrypted_json(self._root / _DOC_META_FILE, meta)
+            self._fts.clear_cache()
+            self._audit.record(
+                name="retrieval_document_lifecycle_updated",
+                metadata={
+                    **transition,
+                    "lifecycle_transition_fingerprint": transition_fingerprint,
+                },
+            )
+
+    def _check_embeddings_available(self) -> tuple[bool, str | None]:
+        """Whether the semantic strategy can run, with a fixed reason when it cannot.
+
+        The answer is the vector strategy's own.  Without one, semantic search
+        is unavailable and retrieval stays keyword-only.  The reason is fixed
+        text because it reaches result diagnostics and warnings.  A caller
+        that wants a different semantic search passes a vector strategy
+        rather than replacing this method or _run_vector_hits.
+        """
+        if self.vector_strategy is None:
+            return False, "embeddings unavailable: this retrieval service has no semantic search strategy"
+        return self.vector_strategy.availability()
+
+    def _run_vector_hits(self, query: RetrievalQuery, candidate_doc_ids: tuple[str, ...]) -> list[RetrievalHit]:
+        """The vector strategy's hits among the candidates; none without a strategy."""
+        if self.vector_strategy is None:
+            return []
+        return self.vector_strategy.search(query, candidate_doc_ids)
 
     def retrieve_fts(self, query: RetrievalQuery) -> RetrievalResult:
-        """Run the deterministic SQLite FTS retrieval path.
+        """Run keyword (SQLite FTS) retrieval only; the semantic strategy never runs.
 
-        The FTS-first MVP keeps this as the canonical retrieval entrypoint so
-        downstream engine callers can depend on a single auditable strategy.
+        The product searches through retrieve_auto, which adds the semantic
+        strategy when the local index is current.  This entry point is for
+        callers that want keyword evidence alone.
         """
-        self._validate_query(query)
-        return self._run_fts_first_retrieval(self._canonicalize_query_scope(query))
+        query, fts_only_request_prefix = self._normalized_fts_only_request(query)
+        self._fts.clear_cache()
+        try:
+            return self._run_fts_first_retrieval(
+                query,
+                fts_only_request_prefix=fts_only_request_prefix,
+            )
+        finally:
+            self._fts.clear_cache()
 
-    def retrieve_fts_payload(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical downstream payload for a single FTS retrieval."""
+    @staticmethod
+    def _fts_only_query_prefix(query_text: str) -> str | None:
+        """Return the explicit FTS-only prefix, preserving it for audit provenance."""
 
-        return self.retrieve_fts(query).as_downstream_payload()
+        stripped = query_text.strip()
+        normalized = stripped.casefold()
+        prefix = next(
+            (item for item in _FTS_ONLY_QUERY_PREFIXES_LONGEST_FIRST if normalized.startswith(item)),
+            None,
+        )
+        return stripped[: len(prefix)] if prefix is not None else None
 
-    def retrieve_fts_context_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical retrieval context bundle for a single FTS retrieval."""
+    def _normalized_fts_only_request(self, query: RetrievalQuery) -> tuple[RetrievalQuery, str | None]:
+        """Canonicalize a query and remove an explicit FTS-only directive for execution."""
 
-        return self.retrieve_fts(query).retrieval_context_bundle()
-
-    def retrieve_fts_citation_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical citation/provenance bundle for a single FTS retrieval."""
-
-        return self.retrieve_fts(query).citation_bundle()
-
-    def retrieve_fts_source_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical retrieval source bundle for a single FTS retrieval."""
-
-        return self.retrieve_fts(query).source_bundle()
-
-    def retrieve_fts_provenance_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical provenance bundle for a single FTS retrieval."""
-
-        return self.retrieve_fts(query).retrieval_provenance_bundle()
-
-    def retrieve_fts_doc_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical doc-focused bundle for a single FTS retrieval."""
-
-        return self.retrieve_fts(query).retrieval_doc_bundle()
-
-    def retrieve_fts_excerpt_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical excerpt-focused bundle for a single FTS retrieval."""
-
-        return self.retrieve_fts(query).retrieval_excerpt_bundle()
-
-    def retrieve_fts_basket_promotion_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return FTS evidence items ready for context-basket promotion."""
-
-        return self.retrieve_fts(query).retrieval_basket_promotion_bundle()
-
-    def retrieve_fts_basket_promotion_items(self, query: RetrievalQuery) -> list[dict[str, object]]:
-        """Return canonical FTS promotion items ready for context-basket insertion."""
-
-        return self.retrieve_fts(query).basket_promotion_items()
-
-    def retrieve_fts_basket_item_add_kwargs(self, query: RetrievalQuery) -> list[dict[str, object]]:
-        """Return add_basket_item kwargs for the canonical FTS retrieval path."""
-
-        return _basket_item_add_kwargs_from_promotion_items(self.retrieve_fts_basket_promotion_items(query))
+        query_text_stripped = query.query_text.strip()
+        fts_only_request_prefix = self._fts_only_query_prefix(query_text_stripped)
+        if fts_only_request_prefix is None:
+            self._validate_query(query)
+            query = self._canonicalize_query_scope(query)
+            return query, None
+        query = self._canonicalize_query_scope(query)
+        literal_query_text = query_text_stripped[len(fts_only_request_prefix) :].strip()
+        if not _fp.query_terms(literal_query_text):
+            raise ValueError("query_text must include searchable terms after an FTS-only directive")
+        normalized_query = replace(
+            query,
+            query_text=literal_query_text,
+        )
+        self._validate_query(normalized_query)
+        return normalized_query, fts_only_request_prefix
 
     def retrieve_auto(self, query: RetrievalQuery) -> RetrievalResult:
-        return self.retrieve_fts(query)
+        return self._retrieve_auto_run(query).detailed_result
 
-    def retrieve_auto_payload(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical downstream payload for the FTS-first auto path."""
+    def _retrieve_auto_run(self, query: RetrievalQuery) -> _RetrievalRun:
+        """Run audited automatic retrieval without expanding its detail bodies."""
+        query, forced_fts_prefix = self._normalized_fts_only_request(query)
 
-        return self.retrieve_auto(query).as_downstream_payload()
+        if forced_fts_prefix is not None:
+            warning = "embeddings bypassed: FTS-only mode explicitly requested via query prefix"
+            logger.info("Hybrid retrieval fallback to FTS: %s", warning)
+            return self._run_fts_first_retrieval_snapshot(
+                query,
+                run_hybrid=False,
+                warning=warning,
+                fts_only_request_prefix=forced_fts_prefix,
+            )
 
-    def retrieve_auto_context_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical retrieval context bundle for the FTS-first auto path."""
+        try:
+            available, warning = self._check_embeddings_available()
+        except Exception as e:
+            available = False
+            warning = f"embeddings availability check failed: {_strategy_failure_detail(e)}"
 
-        return self.retrieve_auto(query).retrieval_context_bundle()
+        if available:
+            return self._run_fts_first_retrieval_snapshot(query, run_hybrid=True)
+        else:
+            # FTS-only fallback when embeddings are missing, downloading, or unavailable.
+            if not warning:
+                warning = "embeddings unavailable: no availability detail"
+            logger.info("Hybrid retrieval fallback to FTS: %s", warning)
+            return self._run_fts_first_retrieval_snapshot(query, run_hybrid=False, warning=warning)
 
-    def retrieve_auto_citation_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical citation/provenance bundle for the FTS-first auto path."""
-
-        return self.retrieve_auto(query).citation_bundle()
-
-    def retrieve_auto_source_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical retrieval source bundle for the FTS-first auto path."""
-
-        return self.retrieve_auto(query).source_bundle()
-
-    def retrieve_auto_provenance_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical provenance bundle for the FTS-first auto path."""
-
-        return self.retrieve_auto(query).retrieval_provenance_bundle()
-
-    def retrieve_auto_doc_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical doc-focused bundle for the FTS-first auto path."""
-
-        return self.retrieve_auto(query).retrieval_doc_bundle()
-
-    def retrieve_auto_excerpt_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return the canonical excerpt-focused bundle for the FTS-first auto path."""
-
-        return self.retrieve_auto(query).retrieval_excerpt_bundle()
-
-    def retrieve_auto_basket_promotion_bundle(self, query: RetrievalQuery) -> dict[str, object]:
-        """Return FTS evidence items ready for context-basket promotion."""
-
-        return self.retrieve_auto(query).retrieval_basket_promotion_bundle()
-
-    def retrieve_auto_basket_promotion_items(self, query: RetrievalQuery) -> list[dict[str, object]]:
-        """Return canonical FTS promotion items for the FTS-first auto path."""
-
-        return self.retrieve_auto(query).basket_promotion_items()
-
-    def retrieve_auto_basket_item_add_kwargs(self, query: RetrievalQuery) -> list[dict[str, object]]:
-        """Return add_basket_item kwargs for the FTS-first auto path."""
-
-        return _basket_item_add_kwargs_from_promotion_items(self.retrieve_auto_basket_promotion_items(query))
+    def clear_cache(self) -> None:
+        """Clear the keyword strategy's query cache."""
+        self._fts.clear_cache()
 
     def fetch_fts_excerpt(self, excerpt_id: str) -> dict[str, object]:
-        """Backward-compatible alias for the canonical FTS-only excerpt lookup path."""
+        """Look up one excerpt as retrieve_fts_excerpt does, recorded under this entry point's name."""
 
         return self._lookup_fts_excerpt(excerpt_id, lookup_entrypoint="fetch_fts_excerpt")
 
@@ -2282,17 +755,118 @@ class RetrievalService:
         fts_excerpt = self._find_fts_excerpt(excerpt_id)
         if fts_excerpt is None:
             raise KeyError(f"unknown excerpt_id: {excerpt_id}")
+        raw_doc_id = fts_excerpt.get("doc_id")
+        if not isinstance(raw_doc_id, str):
+            raise ValueError("FTS excerpt row is missing doc_id")
+        doc_id = self._normalize_and_validate_doc_id(raw_doc_id)
+        row_binding = fts_excerpt.pop("source_binding", None)
+        doc_meta = self._require_current_excerpt_source(excerpt_id, doc_id, row_binding, lookup_entrypoint)
         normalized_excerpt = self._normalize_excerpt_payload(
             fts_excerpt,
             source_strategy="fts",
             lookup_resolution="fts",
+            verified_doc_meta=doc_meta,
         )
+        # Building detailed evidence can overlap with a lifecycle transition.
+        # The last check guards publication of the text as well as promotion.
+        self._require_current_excerpt_source(excerpt_id, doc_id, row_binding, lookup_entrypoint)
         self._record_excerpt_lookup_audit(
             normalized_excerpt,
             lookup_entrypoint=lookup_entrypoint,
             lookup_resolution="fts",
         )
         return normalized_excerpt
+
+    def _require_current_excerpt_source(
+        self,
+        excerpt_id: str,
+        doc_id: str,
+        row_binding: object,
+        lookup_entrypoint: str,
+    ) -> dict[str, object]:
+        # One fresh read supplies both the decision and its audit evidence.
+        doc_meta = self._verified_doc_meta().get(doc_id)
+        binding_valid = not self._require_keyword_binding or (
+            row_binding is not None and doc_meta is not None and row_binding == doc_meta.get("source_binding")
+        )
+        if doc_meta is not None and binding_valid and self._lookup_source_is_retrievable(doc_id, doc_meta):
+            return doc_meta
+        self._audit.record(
+            name="excerpt_lookup_rejected",
+            metadata={
+                "excerpt_id": excerpt_id,
+                "doc_id": doc_id,
+                "lifecycle_status": "missing" if doc_meta is None else self._doc_lifecycle_status(doc_meta),
+                "lifecycle_transition_fingerprint": (
+                    doc_meta.get("lifecycle_transition_fingerprint") if doc_meta is not None else None
+                ),
+                "reason": "source_not_retrievable",
+                "lookup_entrypoint": lookup_entrypoint,
+                "lookup_resolution": "fts",
+            },
+        )
+        raise KeyError(f"unknown excerpt_id: {excerpt_id}")
+
+    def _lookup_source_is_retrievable(self, doc_id: str, doc_meta: dict[str, object] | None) -> bool:
+        """Whether a direct excerpt lookup may answer for this document.
+
+        ``doc_meta`` is the document's entry in a metadata read the lookup has
+        just taken (None when the document has none).  The cache's lifecycle
+        record decides first; a document the authority withholds
+        (_withheld_from_retrieval) is refused too, so a lookup answers for the
+        same documents a search does.
+        """
+
+        return self._doc_meta_is_retrievable(doc_meta) and not self._withheld_from_retrieval((doc_id,))
+
+    def _withheld_from_retrieval(self, doc_ids: tuple[str, ...]) -> set[str]:
+        """The ids among ``doc_ids`` that may not be retrieved although the cache allows them.
+
+        Without a document authority the cache's lifecycle record is the only
+        authority, so nothing is withheld beyond it.  With one, the keyword
+        shortlist, its lifecycle evidence, a document scope and a direct
+        lookup leave out what the store no longer holds as active.
+
+        The cache records a lifecycle change only when the application reports
+        one for a label it still knows.  The former label of a renamed
+        document, and a document trashed or deleted without the cache being
+        told, keep their rows and their ``current`` status in the cache, so
+        the authority is asked.
+
+        An id is withheld when it is not the label of an active document and
+        the authority either has a record under that name or holds the
+        version the cache entry was indexed from.  An id the authority has no
+        record of at all is left to the cache's own lifecycle record; the
+        application adjudicates such material when it is promoted.
+        """
+
+        authority = self.document_authority
+        doc_ids = tuple(doc_ids)
+        if authority is None or not doc_ids:
+            return set()
+        active = {label for label in authority.active_labels() if self._label_is_representable(label)}
+        unlisted = [doc_id for doc_id in doc_ids if doc_id not in active]
+        if not unlisted:
+            return set()
+        meta = self._retrieval_doc_meta()
+        withheld: set[str] = set()
+        for doc_id in unlisted:
+            if authority.has_document_record(doc_id):
+                withheld.add(doc_id)
+                continue
+            version_id = meta.get(doc_id, {}).get("doc_version")
+            if isinstance(version_id, str) and version_id.strip() and authority.holds_version(version_id):
+                withheld.add(doc_id)
+        return withheld
+
+    @staticmethod
+    def _label_is_representable(label: str) -> bool:
+        """Whether the retrieval layer can key a document by this label unchanged."""
+        try:
+            _require_document_label(label)
+        except (TypeError, ValueError):
+            return False
+        return True
 
     @staticmethod
     def _normalize_excerpt_id(excerpt_id: str) -> str:
@@ -2310,16 +884,19 @@ class RetrievalService:
         lookup_entrypoint: str,
         lookup_resolution: str,
     ) -> None:
-        """Record a compact audit trail for deterministic excerpt lookups."""
+        """Record the lookup identity and admission evidence without excerpt content."""
 
         span = excerpt.get("span")
         if not isinstance(span, dict):
             span = None
+        source_record = excerpt.get("doc_source_record")
         self._audit.record(
             name="excerpt_lookup_completed",
             metadata={
+                "schema_version": 1,
                 "excerpt_id": excerpt.get("excerpt_id"),
                 "doc_id": excerpt.get("doc_id"),
+                "doc_version": source_record.get("doc_version") if isinstance(source_record, dict) else None,
                 "doc_type": excerpt.get("doc_type"),
                 "source_type": excerpt.get("source_type"),
                 "source_strategy": excerpt.get("source_strategy"),
@@ -2329,20 +906,14 @@ class RetrievalService:
                 "retrieval_backend": excerpt.get("retrieval_backend"),
                 "retrieval_mode": excerpt.get("retrieval_mode"),
                 "retrieval_policy": copy.deepcopy(self._retrieval_policy.as_snapshot()),
-                "title_hint": excerpt.get("title_hint"),
                 "source_hash": excerpt.get("source_hash"),
                 "doc_identity_fingerprint": excerpt.get("doc_identity_fingerprint"),
-                "snippet": excerpt.get("snippet"),
-                "text_hash": excerpt.get("text_hash"),
+                "doc_source_record_fingerprint": excerpt.get("doc_source_record_fingerprint"),
                 "excerpt_text_hash": excerpt.get("excerpt_text_hash"),
                 "excerpt_fingerprint": excerpt.get("excerpt_fingerprint"),
                 "excerpt_lookup_fingerprint": excerpt.get("excerpt_lookup_fingerprint"),
                 "basket_item_id": excerpt.get("basket_item_id"),
-                "basket_item_ids": copy.deepcopy(excerpt.get("basket_item_ids", [])),
                 "basket_item_fingerprint": excerpt.get("basket_item_fingerprint"),
-                "basket_item_fingerprints": copy.deepcopy(excerpt.get("basket_item_fingerprints", [])),
-                "basket_promotion_item": copy.deepcopy(excerpt.get("basket_promotion_item")),
-                "basket_promotion_items": copy.deepcopy(excerpt.get("basket_promotion_items", [])),
                 "promotion_item_fingerprint": excerpt.get("promotion_item_fingerprint"),
                 "basket_promotion_source": excerpt.get("basket_promotion_source"),
                 "basket_promotion_count": excerpt.get("basket_promotion_count"),
@@ -2354,82 +925,313 @@ class RetrievalService:
             },
         )
 
-    def _run_fts_first_retrieval(self, query: RetrievalQuery) -> RetrievalResult:
+    def _run_fts_first_retrieval(
+        self,
+        query: RetrievalQuery,
+        *,
+        run_hybrid: bool = False,
+        warning: str | None = None,
+        fts_only_request_prefix: str | None = None,
+    ) -> RetrievalResult:
+        return self._run_fts_first_retrieval_snapshot(
+            query,
+            run_hybrid=run_hybrid,
+            warning=warning,
+            fts_only_request_prefix=fts_only_request_prefix,
+        ).detailed_result
+
+    def _run_fts_first_retrieval_snapshot(
+        self,
+        query: RetrievalQuery,
+        *,
+        run_hybrid: bool = False,
+        warning: str | None = None,
+        fts_only_request_prefix: str | None = None,
+    ) -> _RetrievalRun:
+        """Run the retrieval pipeline over one view of the document metadata."""
+
+        with self._retrieval_doc_meta_view(include_retired=not self._is_doc_scoped(query.scope)):
+            return self._run_fts_first_retrieval_stages(
+                query,
+                run_hybrid=run_hybrid,
+                warning=warning,
+                fts_only_request_prefix=fts_only_request_prefix,
+            )
+
+    def _run_fts_first_retrieval_stages(
+        self,
+        query: RetrievalQuery,
+        *,
+        run_hybrid: bool = False,
+        warning: str | None = None,
+        fts_only_request_prefix: str | None = None,
+    ) -> _RetrievalRun:
+        """Run the retrieval pipeline: a keyword shortlist, then an optional semantic merge.
+
+        The keyword (SQLite FTS) strategy always runs first and yields the
+        candidate shortlist.  This method handles:
+        1. Keyword-only runs (run_hybrid=False): requested by retrieve_fts or a
+           keyword-only query prefix, or used when embeddings are unavailable,
+           downloading or disabled.
+        2. Hybrid runs (run_hybrid=True, the default mode when the local index
+           is current): the semantic strategy also runs and its hits are merged
+           with the keyword hits and ranked deterministically (hybrid_rank).
+        3. Lifecycle filtering: Excludes logically deleted, trashed, or source-deleted
+           content from appearing in normal search or context assembly.
+        4. Provenance persistence: Details query/filter/ranking, source chunk,
+           and durable basket-promotion links.
+
+        Hits carry auditable excerpt provenance, and promotion records that
+        fail validation are returned as rejections.
+        """
         started = self._now_fn()
         query_fingerprint = self._query_fingerprint(query)
         fts_match_query_fingerprint = self._fts_match_query_fingerprint(query.query_text)
-        retrieval_policy = retrieval_policy_snapshot()
-        fts_shortlist_limit = self._fts_shortlist_limit(query.constraints.max_results)
+        warnings_list = [warning] if warning else []
+        fallback_reason = None
+        vector_strategy_status = "not_requested"
+        if run_hybrid:
+            retrieval_policy = HYBRID_POLICY.as_snapshot()
+        else:
+            retrieval_policy = retrieval_policy_snapshot()
+
+        # Lifecycle filtering: Exclude logically deleted, trashed, or source-deleted content.
+        scope_doc_id = self._doc_scope_id(query.scope)
+        excluded_doc_ids = self._excluded_retrieval_doc_ids() if scope_doc_id is None else ()
+        if excluded_doc_ids:
+            warnings_list.append(f"lifecycle_filter: {len(excluded_doc_ids)} documents excluded")
+            logger.info("Lifecycle filter excluded %d document IDs from search candidates", len(excluded_doc_ids))
+
+        fts_shortlist_limit = _fts_shortlist_limit(query.constraints.max_results)
+
         date_range = query.constraints.date_range
-        fts_candidate_scan_limit = self._fts_candidate_scan_limit(fts_shortlist_limit, date_range=date_range)
+        fts_candidate_scan_limit = _fts_candidate_scan_limit(fts_shortlist_limit, date_range=date_range)
         fts_shortlist_query = self._build_fts_shortlist_query(query, max_results=fts_shortlist_limit)
         fts_shortlist_query_fingerprint = self._query_fingerprint(fts_shortlist_query)
-        fts_shortlist = (
-            self._candidate_docs_from_fts(
+        scoped_exclusion: dict[str, object] = {}
+        audit_lifecycle_filter = None
+        if scope_doc_id is not None:
+            raw_fts_shortlist: tuple[str, ...] = ()
+            fts_shortlist: tuple[str, ...] = ()
+            lifecycle_filter_snapshot = self._lifecycle_filter_snapshot((scope_doc_id,))
+            exclusions = cast(list[dict[str, object]], lifecycle_filter_snapshot["excluded_docs"])
+            scoped_exclusion = next(iter(exclusions), {})
+            candidate_doc_ids = () if scoped_exclusion else (scope_doc_id,)
+            candidate_source = "doc_scope"
+        else:
+            raw_fts_shortlist = self._candidate_docs_from_fts(
                 query,
                 limit=fts_shortlist_limit,
                 date_range=date_range,
                 scan_limit=fts_candidate_scan_limit,
+                include_excluded=True,
             )
-            if not self._is_doc_scoped(query.scope)
-            else ()
-        )
-        if date_range is not None:
-            fts_shortlist = self._filter_candidate_doc_ids_by_date_range(fts_shortlist, date_range)
-        candidate_doc_ids = self._candidate_docs_from_scope(query.scope, fallback=fts_shortlist)
+            fts_shortlist = self._candidate_docs_from_fts(
+                query,
+                limit=fts_shortlist_limit,
+                date_range=date_range,
+                scan_limit=fts_candidate_scan_limit,
+                include_excluded=False,
+            )
+            candidate_source, candidate_doc_ids = self._candidate_docs_from_scope(query.scope, fallback=fts_shortlist)
+            candidate_doc_ids = self._filter_retrievable_doc_ids(candidate_doc_ids)
+            lifecycle_filter_snapshot = self._lifecycle_filter_snapshot(raw_fts_shortlist)
+        audit_raw_fts_shortlist = raw_fts_shortlist
+        if scope_doc_id is None and self._retired_source_bindings is not None and lifecycle_filter_snapshot["excluded_docs"]:
+            # The full raw shortlist is encrypted audit evidence. Its excluded
+            # identities and transitions must not flow into hits or promotions.
+            audit_lifecycle_filter = lifecycle_filter_snapshot
+            visible_doc_ids = cast(list[str], lifecycle_filter_snapshot["retrievable_doc_ids"])
+            raw_fts_shortlist = tuple(visible_doc_ids)
+            lifecycle_filter_snapshot = {
+                **lifecycle_filter_snapshot,
+                "input_doc_ids": visible_doc_ids,
+                "excluded_docs": [],
+                "excluded_doc_ids": [],
+                "excluded_doc_count": 0,
+            }
         if date_range is not None:
             candidate_doc_ids = self._filter_candidate_doc_ids_by_date_range(candidate_doc_ids, date_range)
-        effective_candidate_doc_count = self._effective_candidate_doc_count(query.scope, candidate_doc_ids)
-        candidate_resolution = self._candidate_resolution_snapshot(
-            query,
-            query_fingerprint=query_fingerprint,
-            candidate_doc_ids=candidate_doc_ids,
-            fts_shortlist_doc_ids=fts_shortlist,
-        )
-        if candidate_doc_ids or date_range is None:
+        if candidate_doc_ids:
             fts_run = self._fts.retrieve(query, candidate_doc_ids=candidate_doc_ids)
         else:
             fts_run = StrategyRun(strategy_id=self._fts.id, hits=[], elapsed_ms=0, cache_used=False)
-        merged_hits = self._merge_hits([fts_run], max_results=query.constraints.max_results)
+        if run_hybrid and not scoped_exclusion:
+            started_vec = self._now_fn()
+            # The keyword strategy applies the query's document-type filter in
+            # SQL.  A vector strategy is given candidate documents only, and a
+            # candidate set that was not derived from the keyword shortlist
+            # holds documents of every type, so the filter is applied here to
+            # the candidates the vector strategy may answer for.
+            vector_candidate_doc_ids = self._filter_candidate_doc_ids_by_doc_types(
+                candidate_doc_ids,
+                query.constraints.doc_types,
+            )
+            try:
+                if getattr(self.vector_strategy, "checks_availability_on_search", False) is not True:
+                    available, check_warning = self._check_embeddings_available()
+                    if not available:
+                        raise RetrievalStrategyUnavailableError(check_warning or "embeddings unavailable")
+                raw_vector_hits = self._run_vector_hits(query, candidate_doc_ids=vector_candidate_doc_ids)
+                vector_hits = self._filter_vector_hits_to_candidates(
+                    raw_vector_hits,
+                    candidate_doc_ids=vector_candidate_doc_ids,
+                )
+                vector_candidate_filter_snapshot = self._vector_candidate_filter_snapshot(
+                    raw_vector_hits,
+                    accepted_hits=vector_hits,
+                    candidate_doc_ids=vector_candidate_doc_ids,
+                )
+                vector_strategy_status = "completed" if vector_hits else "completed_empty"
+                logger.info(
+                    "Hybrid vector strategy query finished with status: %s (%d raw, %d filtered hits)",
+                    vector_strategy_status,
+                    len(raw_vector_hits),
+                    len(vector_hits),
+                )
+            except Exception as e:
+                vector_hits = []
+                vector_candidate_filter_snapshot = self._vector_candidate_filter_snapshot(
+                    [],
+                    accepted_hits=[],
+                    candidate_doc_ids=vector_candidate_doc_ids,
+                )
+                vector_strategy_status = "failed"
+                fallback_reason = f"embeddings query failed: {_strategy_failure_detail(e)}"
+                logger.warning("Vector retrieval strategy failed: %s", fallback_reason)
+                warnings_list.append(fallback_reason)
+            elapsed_ms_vec = max(0, int((self._now_fn() - started_vec).total_seconds() * 1000))
+            vector_run = StrategyRun(strategy_id="vector", hits=vector_hits, elapsed_ms=elapsed_ms_vec, cache_used=False)
+            strategy_runs = [fts_run, vector_run]
+            # Vector hits from outside the candidate set stay in the run only so
+            # the lifecycle suppression record can count them; they are never
+            # ranked, even if their document is restored before the merge's
+            # own lifecycle read.
+            ranking_runs = [
+                fts_run,
+                replace(
+                    vector_run,
+                    hits=self._vector_hits_inside_candidates(
+                        vector_hits,
+                        candidate_doc_ids=vector_candidate_doc_ids,
+                    ),
+                ),
+            ]
+        else:
+            strategy_runs = [fts_run]
+            ranking_runs = strategy_runs
+            vector_candidate_filter_snapshot = self._vector_candidate_filter_snapshot(
+                [],
+                accepted_hits=[],
+                candidate_doc_ids=candidate_doc_ids,
+            )
+        audit_lifecycle_suppression = self._lifecycle_suppression_snapshot(strategy_runs)
+        audit_vector_candidate_filter = vector_candidate_filter_snapshot
+        audit_strategy_runs = strategy_runs
+        audit_vector_strategy_status = vector_strategy_status
+        audit_fallback_reason = fallback_reason
+        lifecycle_suppression_snapshot = audit_lifecycle_suppression
+        merged_hits = self._merge_hits(
+            ranking_runs,
+            max_results=query.constraints.max_results,
+            prefer_exact_matches=query.constraints.prefer_exact_matches,
+        )
+        if scope_doc_id is not None and not scoped_exclusion:
+            fresh_filter = self._lifecycle_filter_snapshot((scope_doc_id,), metadata=self._verified_doc_meta())
+            exclusions = cast(list[dict[str, object]], fresh_filter["excluded_docs"])
+            suppressed = cast(list[dict[str, object]], audit_lifecycle_suppression["suppressed_docs"])
+            scoped_exclusion = next(iter(exclusions), {}) or next(
+                (item for item in suppressed if item["doc_id"] == scope_doc_id), {}
+            )
+        if scoped_exclusion:
+            # This projection also covers a scope withheld while the search was running.
+            # Evidence from those strategy runs remains available in encrypted audit.
+            lifecycle_filter_snapshot = {
+                **lifecycle_filter_snapshot,
+                "contract_version": 1,
+                "retrievable_doc_ids": [],
+                "excluded_doc_count": 1,
+                "excluded_docs": [{"doc_id": scope_doc_id, "reason": "source_not_retrievable"}],
+                "excluded_doc_ids": [scope_doc_id],
+            }
+            candidate_doc_ids = ()
+            merged_hits = []
+            lifecycle_suppression_snapshot = self._lifecycle_suppression_snapshot([])
+            vector_candidate_filter_snapshot = self._vector_candidate_filter_snapshot(
+                [], accepted_hits=[], candidate_doc_ids=(),
+            )
+            fts_run = StrategyRun(strategy_id=self._fts.id, hits=[], elapsed_ms=0, cache_used=False)
+            strategy_runs = [fts_run]
+            if run_hybrid:
+                vector_run = StrategyRun(strategy_id="vector", hits=[], elapsed_ms=0, cache_used=False)
+                strategy_runs.append(vector_run)
+            vector_strategy_status = "not_requested"
+            fallback_reason = None
+            warnings_list = [warning] if warning else []
+        if run_hybrid and vector_strategy_status == "failed":
+            retrieval_resolution = "hybrid_fts_fallback"
+        elif run_hybrid and vector_strategy_status in {"completed_empty", "not_requested"}:
+            retrieval_resolution = "hybrid_no_vector_hits"
+        elif run_hybrid:
+            retrieval_resolution = "hybrid"
+        else:
+            retrieval_resolution = "fts_only"
+        effective_candidate_doc_count = self._effective_candidate_doc_count(candidate_doc_ids)
+        candidate_resolution = self._candidate_resolution_snapshot(
+            query,
+            query_fingerprint=query_fingerprint,
+            resolution_source=candidate_source,
+            candidate_doc_ids=candidate_doc_ids,
+            fts_shortlist_doc_ids=fts_shortlist,
+            raw_fts_shortlist_doc_ids=raw_fts_shortlist,
+            lifecycle_filter=lifecycle_filter_snapshot,
+        )
+        candidate_evidence = CandidateEvidenceRef(
+            candidate_resolution_fingerprint=_fp.stable_fingerprint(candidate_resolution),
+            lifecycle_filter_fingerprint=cast(str, candidate_resolution["lifecycle_filter_fingerprint"]),
+        )
         merged_hits = self._with_run_provenance(
             merged_hits,
             query=query,
             query_fingerprint=query_fingerprint,
+            fts_match_query_fingerprint=fts_match_query_fingerprint,
             retrieval_policy=retrieval_policy,
             candidate_doc_count=effective_candidate_doc_count,
-            candidate_resolution=candidate_resolution,
-            fts_shortlist_doc_ids=fts_shortlist,
+            candidate_evidence=candidate_evidence,
+            retrieval_resolution=retrieval_resolution,
+            vector_strategy_status=vector_strategy_status,
+            fallback_reason=fallback_reason,
         )
-        doc_hits = self._build_doc_hits(
+        doc_hits, merged_hits = self._build_doc_hits(
             query,
             merged_hits,
             query_fingerprint=query_fingerprint,
             retrieval_policy=retrieval_policy,
             candidate_doc_count=effective_candidate_doc_count,
-            candidate_resolution=candidate_resolution,
-            fts_shortlist_doc_ids=fts_shortlist,
+            candidate_evidence=candidate_evidence,
         )
-        citation_status = {
-            "required": query.constraints.require_citations,
-            "available": bool(merged_hits),
-            "satisfied": (not query.constraints.require_citations) or bool(merged_hits),
-            "doc_count": len(doc_hits),
-            "excerpt_count": len(merged_hits),
-        }
-        if query.constraints.require_citations and not citation_status["satisfied"]:
+        missing_required_citations = query.constraints.require_citations and not any(
+            hit.excerpt_id is not None for hit in merged_hits
+        )
+        if missing_required_citations and not scoped_exclusion:
             raise ValueError("citation-required retrieval returned no excerpt hits")
         retrieval_manifest = self._build_retrieval_manifest(
             doc_hits,
             merged_hits,
             retrieval_policy=retrieval_policy,
             fts_match_query_fingerprint=fts_match_query_fingerprint,
+            lifecycle_filter=lifecycle_filter_snapshot,
         )
         result_fingerprint = self._build_result_fingerprint(
             query_fingerprint=query_fingerprint,
             retrieval_manifest=retrieval_manifest,
         )
-        doc_hits = self._with_doc_result_fingerprint(doc_hits, result_fingerprint=result_fingerprint)
+        doc_hits = self._with_result_fingerprint(doc_hits, result_fingerprint=result_fingerprint)
         merged_hits = self._with_result_fingerprint(merged_hits, result_fingerprint=result_fingerprint)
+        caches_used = {
+            fts_run.strategy_id: fts_run.cache_used,
+            **({"vector": vector_run.cache_used} if run_hybrid else {}),
+        }
         retrieval_evidence = self._build_retrieval_evidence(
             query=query,
             doc_hits=doc_hits,
@@ -2438,80 +1240,168 @@ class RetrievalService:
             query_fingerprint=query_fingerprint,
             result_fingerprint=result_fingerprint,
             retrieval_policy=retrieval_policy,
+            caches_used=caches_used,
             candidate_doc_count=effective_candidate_doc_count,
             candidate_resolution=candidate_resolution,
             fts_shortlist_doc_ids=fts_shortlist,
+            fts_match_query_fingerprint=fts_match_query_fingerprint,
+            fts_shortlist_query_fingerprint=fts_shortlist_query_fingerprint,
         )
-        retrieval_manifest["basket_item_fingerprints"] = list(retrieval_evidence["basket_item_fingerprints"])
-        elapsed_ms_total = max(0, int((self._now_fn() - started).total_seconds() * 1000))
+        retrieval_manifest = self._manifest_with_basket_item_fingerprints(
+            retrieval_manifest,
+            cast(list[str], retrieval_evidence["basket_item_fingerprints"]),
+        )
+        strategy_run_summary = self._strategy_run_summary(
+            strategy_runs,
+            final_hits=merged_hits,
+            lifecycle_suppression=lifecycle_suppression_snapshot,
+            vector_strategy_status=vector_strategy_status,
+        )
+        audit_strategy_run_summary = self._strategy_run_summary(
+            audit_strategy_runs,
+            final_hits=merged_hits,
+            lifecycle_suppression=audit_lifecycle_suppression,
+            vector_strategy_status=audit_vector_strategy_status,
+        ) if scoped_exclusion else strategy_run_summary
+        active_strategy_ids = cast(list[str], retrieval_policy["active_strategy_ids"])
+        audit_caches_used = {run.strategy_id: run.cache_used for run in audit_strategy_runs}
+        audit_candidate_resolution = dict(candidate_resolution)
+        audit_candidate_resolution.pop("lifecycle_filter")
+        if audit_lifecycle_filter is not None:
+            audit_candidate_resolution.update(
+                raw_fts_shortlist_doc_ids=list(audit_raw_fts_shortlist),
+                raw_fts_shortlist_count=len(audit_raw_fts_shortlist),
+                lifecycle_filter_fingerprint=_fp.stable_fingerprint(audit_lifecycle_filter),
+            )
+        else:
+            audit_lifecycle_filter = lifecycle_filter_snapshot
+        audit_lifecycle_filter_fingerprint = audit_candidate_resolution.pop("lifecycle_filter_fingerprint")
+        elapsed_ms_total = 0 if scoped_exclusion else max(0, int((self._now_fn() - started).total_seconds() * 1000))
+        lifecycle_excluded_doc_ids = list(lifecycle_filter_snapshot.get("excluded_doc_ids", []))
+        lifecycle_excluded_doc_count = int(lifecycle_filter_snapshot.get("excluded_doc_count", 0))
+        lifecycle_suppressed_hit_doc_ids = list(lifecycle_suppression_snapshot.get("suppressed_doc_ids", []))
+        lifecycle_suppressed_hit_count = int(lifecycle_suppression_snapshot.get("suppressed_hit_count", 0))
+        lifecycle_suppression_fingerprint = _fp.stable_fingerprint(lifecycle_suppression_snapshot)
+        vector_candidate_filter_fingerprint = _fp.stable_fingerprint(vector_candidate_filter_snapshot)
         diagnostics = {
             "retrieval_policy": retrieval_policy,
             "retrieval_backend": retrieval_policy["retrieval_backend"],
             "retrieval_mode": retrieval_policy["retrieval_mode"],
-            "active_strategy_ids": list(retrieval_policy["active_strategy_ids"]),
+            "retrieval_resolution": retrieval_resolution,
+            "vector_strategy_status": vector_strategy_status,
+            "fallback_reason": fallback_reason,
+            "active_strategy_ids": list(active_strategy_ids),
             "deferred_strategy_ids": list(retrieval_policy["deferred_strategy_ids"]),
             "query_fingerprint": query_fingerprint,
             "fts_match_query_fingerprint": fts_match_query_fingerprint,
             "query_scope": query.scope,
             "query_intent": query.intent,
             "doc_scope_id": self._doc_scope_id(query.scope),
-            "date_range": list(date_range) if date_range is not None else None,
+            "date_range": _date_range_list(date_range),
             "fts_shortlist_limit": fts_shortlist_limit,
             "fts_shortlist_query_fingerprint": fts_shortlist_query_fingerprint,
             "fts_candidate_scan_limit": fts_candidate_scan_limit,
             "candidate_doc_count": effective_candidate_doc_count,
             "candidate_doc_ids": list(candidate_doc_ids),
             "candidate_resolution": candidate_resolution,
+            "lifecycle_filter": lifecycle_filter_snapshot,
+            **candidate_evidence.to_dict(),
+            "lifecycle_excluded_doc_count": lifecycle_excluded_doc_count,
+            "lifecycle_excluded_doc_ids": lifecycle_excluded_doc_ids,
+            "lifecycle_suppression": lifecycle_suppression_snapshot,
+            "lifecycle_suppression_fingerprint": lifecycle_suppression_fingerprint,
+            "lifecycle_suppressed_hit_count": lifecycle_suppressed_hit_count,
+            "lifecycle_suppressed_hit_doc_ids": lifecycle_suppressed_hit_doc_ids,
+            "vector_candidate_filter": vector_candidate_filter_snapshot,
+            "vector_candidate_filter_fingerprint": vector_candidate_filter_fingerprint,
             "fts_shortlist_count": len(fts_shortlist),
             "fts_shortlist_doc_ids": list(fts_shortlist),
-            "strategies_used": list(retrieval_policy["active_strategy_ids"]),
-            "elapsed_ms_by_strategy": {fts_run.strategy_id: fts_run.elapsed_ms},
-            "caches_used": {fts_run.strategy_id: fts_run.cache_used},
+            "raw_fts_shortlist_doc_ids": list(raw_fts_shortlist),
+            "raw_fts_shortlist_count": len(raw_fts_shortlist),
+            "strategies_used": completed_strategy_ids(active_strategy_ids, strategy_run_summary),
+            "strategy_run_summary": strategy_run_summary,
+            "elapsed_ms_by_strategy": {
+                fts_run.strategy_id: fts_run.elapsed_ms,
+                **({"vector": vector_run.elapsed_ms} if run_hybrid else {})
+            },
+            "caches_used": caches_used,
             "elapsed_ms_total": elapsed_ms_total,
             "doc_hits_count": len(doc_hits),
             "excerpt_hits_count": len(merged_hits),
             "doc_hits_fingerprint": retrieval_manifest["doc_hits_fingerprint"],
             "excerpt_hits_fingerprint": retrieval_manifest["excerpt_hits_fingerprint"],
-            "citation_status": citation_status,
+            "citation_status": copy.copy(retrieval_evidence["citation_status"]),
+            "query_constraints": _query_constraints_snapshot(query),
             "retrieval_evidence_fingerprint": retrieval_evidence["retrieval_evidence_fingerprint"],
             "retrieval_manifest": retrieval_manifest,
             "retrieval_evidence": retrieval_evidence,
             "result_fingerprint": result_fingerprint,
+            "warnings": warnings_list,
+            "fts_only_request_prefix": fts_only_request_prefix,
         }
         query_hash = hashlib.sha256(query.query_text.encode("utf-8")).hexdigest()
         audit = self._audit.record(
             name="retrieval_executed",
             metadata={
+                "schema_version": 2,
                 "query_hash": query_hash,
                 "query_fingerprint": query_fingerprint,
                 "fts_match_query_fingerprint": fts_match_query_fingerprint,
                 "retrieval_policy": retrieval_policy,
-                "retrieval_mode": diagnostics["retrieval_mode"],
+                "retrieval_resolution": diagnostics["retrieval_resolution"],
+                "vector_strategy_status": audit_vector_strategy_status,
+                "fallback_reason": audit_fallback_reason,
                 "query_scope": query.scope,
                 "date_range": diagnostics["date_range"],
-                "active_strategy_ids": diagnostics["active_strategy_ids"],
-                "deferred_strategy_ids": diagnostics["deferred_strategy_ids"],
-                "strategies_used": diagnostics["strategies_used"],
+                "strategies_used": completed_strategy_ids(active_strategy_ids, audit_strategy_run_summary),
+                "strategy_run_summary": audit_strategy_run_summary,
+                "hybrid_dedupe_summary": self._hybrid_dedupe_summary(merged_hits),
                 "elapsed_ms_by_strategy": diagnostics["elapsed_ms_by_strategy"],
+                "caches_used": audit_caches_used,
                 "doc_ids_count": len({hit.doc_id for hit in merged_hits}),
                 "hits_count": len(merged_hits),
-                "candidate_resolution": candidate_resolution,
+                "candidate_resolution": audit_candidate_resolution,
+                "lifecycle_filter": audit_lifecycle_filter,
+                "lifecycle_filter_fingerprint": audit_lifecycle_filter_fingerprint,
+                "lifecycle_excluded_doc_count": audit_lifecycle_filter["excluded_doc_count"],
+                "lifecycle_suppression": audit_lifecycle_suppression,
+                "lifecycle_suppression_fingerprint": (
+                    _fp.stable_fingerprint(audit_lifecycle_suppression)
+                    if scoped_exclusion else lifecycle_suppression_fingerprint
+                ),
+                "vector_candidate_filter": audit_vector_candidate_filter,
+                "vector_candidate_filter_fingerprint": (
+                    _fp.stable_fingerprint(audit_vector_candidate_filter)
+                    if scoped_exclusion else vector_candidate_filter_fingerprint
+                ),
+                **{
+                    key: scoped_exclusion[key]
+                    for key in ("doc_id", "lifecycle_status", "lifecycle_transition_fingerprint", "reason")
+                    if key in scoped_exclusion
+                },
                 "fts_shortlist_query_fingerprint": fts_shortlist_query_fingerprint,
-                "fts_shortlist_doc_ids": diagnostics["fts_shortlist_doc_ids"],
-                "retrieval_manifest": retrieval_manifest,
-                "retrieval_evidence": retrieval_evidence,
+                "warnings": diagnostics["warnings"],
+                "fts_only_request_prefix": diagnostics["fts_only_request_prefix"],
+                "retrieval_manifest": self._audit_retrieval_manifest(
+                    retrieval_manifest,
+                    audit_lifecycle_filter_fingerprint=audit_lifecycle_filter_fingerprint,
+                    audit_lifecycle_excluded_doc_count=audit_lifecycle_filter["excluded_doc_count"],
+                ),
+                "retrieval_evidence": self._audit_retrieval_evidence(retrieval_evidence),
                 "retrieval_evidence_fingerprint": retrieval_evidence["retrieval_evidence_fingerprint"],
                 "doc_hits_fingerprint": retrieval_manifest["doc_hits_fingerprint"],
                 "excerpt_hits_fingerprint": retrieval_manifest["excerpt_hits_fingerprint"],
                 "result_fingerprint": result_fingerprint,
             },
         )
-        return RetrievalResult(
+        if missing_required_citations:
+            raise ValueError("citation-required retrieval returned no excerpt hits")
+        return _RetrievalRun(
             query=query,
             doc_hits=doc_hits,
             hits=merged_hits,
-            diagnostics=diagnostics,
-            evidence=retrieval_evidence,
+            _diagnostics=diagnostics,
+            _evidence=retrieval_evidence,
             audit_ref=audit.event_id,
             result_fingerprint=result_fingerprint,
         )
@@ -2525,44 +1415,35 @@ class RetrievalService:
         match_query, query_terms = self._build_fts_match_query(query.query_text)
         fts_match_query_fingerprint = self._fts_match_query_fingerprint(query.query_text)
         query_fingerprint = self._query_fingerprint(query)
-        exact_phrase = self._normalized_query_text(query.query_text)
+        exact_phrase = _fp.normalized_query_text(query.query_text)
         scope_doc = self._doc_scope_id(query.scope)
-        allowed_doc_types = self._normalized_doc_types(query.constraints.doc_types)
-        effective_candidate_doc_count = self._effective_candidate_doc_count(query.scope, candidate_doc_ids)
-        select_exact_rank = "CASE WHEN instr(lower(text), ?) > 0 THEN 0 ELSE 1 END AS exact_rank" if query.constraints.prefer_exact_matches else "0 AS exact_rank"
-        where_clauses = ["fts_entries MATCH ?"]
-        params: list[object] = []
-        if query.constraints.prefer_exact_matches:
-            params.append(exact_phrase)
-        params.append(match_query)
-        if scope_doc is not None:
-            where_clauses.append("doc_id = ?")
-            params.append(scope_doc)
-        elif candidate_doc_ids:
-            placeholders = ",".join("?" for _ in candidate_doc_ids)
-            where_clauses.append(f"doc_id IN ({placeholders})")
-            params.extend(candidate_doc_ids)
-        if allowed_doc_types:
-            placeholders = ",".join("?" for _ in allowed_doc_types)
-            where_clauses.append(f"lower(doc_type) IN ({placeholders})")
-            params.extend(allowed_doc_types)
-        limit = max(25, query.constraints.max_results)
-        params.append(limit)
-        sql = (
-            f"SELECT rowid, doc_id, excerpt_id, doc_type, title_hint, char_start, char_end, text, "
-            f"bm25(fts_entries) AS fts_rank, {select_exact_rank} "
-            "FROM fts_entries "
-            f"WHERE {' AND '.join(where_clauses)} "
-            "ORDER BY exact_rank ASC, fts_rank ASC, doc_id ASC, char_start ASC, char_end ASC, excerpt_id ASC "
-            "LIMIT ?"
+        if scope_doc is not None and not self._doc_meta_is_retrievable(self._retrieval_doc_meta().get(scope_doc)):
+            return []
+        candidate_doc_ids = self._filter_retrievable_doc_ids(candidate_doc_ids)
+        effective_candidate_doc_count = self._effective_candidate_doc_count(candidate_doc_ids)
+        select_exact_rank, where_sql, params = self._fts_match_filter(
+            query,
+            match_query=match_query,
+            exact_phrase=exact_phrase,
+            scope_doc=scope_doc,
+            candidate_doc_ids=candidate_doc_ids,
         )
-        rows = self._query_fts_db(sql, tuple(params))
+        limit = _fts_shortlist_limit(query.constraints.max_results)
+        rows = self._query_ranked_fts_rows(
+            "rowid, doc_id, excerpt_id, doc_type, title_hint, char_start, char_end, text",
+            select_exact_rank,
+            where_sql,
+            params,
+            limit=limit,
+        )
         hits: list[RetrievalHit] = []
         for rank, row in enumerate(rows, start=1):
             doc_id = str(row["doc_id"])
             excerpt_text = str(row["text"])
-            matched_terms = self._matched_query_terms(query_terms, excerpt_text)
-            title_hint = self._safe_title_hint(query, str(row["title_hint"] or ""))
+            matched_terms = _fp.matched_query_terms(query_terms, excerpt_text)
+            title_hint = self._title_hint(
+                str(row["title_hint"] or ""), getattr(query, "confidentiality_profile", None)
+            )
             provenance = self._build_fts_provenance(
                 doc_id=doc_id,
                 excerpt_id=str(row["excerpt_id"]),
@@ -2579,159 +1460,360 @@ class RetrievalService:
                 candidate_doc_count=effective_candidate_doc_count,
                 query_date_range=query.constraints.date_range,
                 title_hint=title_hint,
+                confidentiality_profile=query.confidentiality_profile,
             )
+            is_exact = False
+            if query.constraints.prefer_exact_matches:
+                try:
+                    raw_rank = row["exact_rank"]
+                    if raw_rank is not None:
+                        is_exact = int(raw_rank) == 0
+                except (IndexError, KeyError, TypeError, ValueError) as exc:
+                    logger.debug("Failed to evaluate exact_rank for a hit: %s", type(exc).__name__)
+                    is_exact = False
+                if not is_exact and exact_phrase and excerpt_text and exact_phrase in excerpt_text.casefold():
+                    is_exact = True
+            if is_exact:
+                provenance["exact_term_match"] = True
+                provenance["exact_match"] = True
+
+            span_dict: dict[str, object] = {
+                "char_range": {"start": int(row["char_start"]), "end": int(row["char_end"])},
+            }
+            sec_id = provenance.get("section_id")
+            if isinstance(sec_id, str) and sec_id.strip():
+                span_dict["section_id"] = sec_id.strip()
+            page_num = provenance.get("page_number")
+            if isinstance(page_num, int) and page_num > 0:
+                span_dict["page_number"] = page_num
+                span_dict["page"] = page_num
+            reading_order = provenance.get("reading_order")
+            if isinstance(reading_order, int) and not isinstance(reading_order, bool):
+                span_dict["reading_order"] = reading_order
+
+            node_path = None
+            if isinstance(sec_id, str) and sec_id.strip():
+                node_path = [{"id": sec_id.strip(), "title": title_hint or sec_id.strip()}]
+
             hits.append(
                 RetrievalHit(
                     doc_id=doc_id,
                     excerpt_id=str(row["excerpt_id"]),
                     excerpt_text=excerpt_text,
-                    span={"char_range": {"start": int(row["char_start"]), "end": int(row["char_end"])}},
+                    span=span_dict,
                     title_hint=title_hint,
-                    score=round(1.0 / rank, 3),
-                    source_strategy="fts",
+                    score=_reciprocal_rank_score(rank),
+                    source_strategy=_FTS_SOURCE_STRATEGY,
                     rationale="sqlite_fts_match",
-                    node_path=None,
+                    node_path=node_path,
                     provenance=provenance,
                 )
             )
         return hits
 
-    def _merge_hits(self, runs: list[StrategyRun], *, max_results: int) -> list[RetrievalHit]:
-        combined: list[RetrievalHit] = []
-        for run in runs:
-            if run.strategy_id != _FTS_SOURCE_STRATEGY:
-                raise ValueError(f"unsupported retrieval run strategy: {run.strategy_id}")
-            for hit in run.hits:
-                if isinstance(hit, RetrievalHit):
-                    provenance_source_strategy = hit.provenance.get(
-                        "source_strategy",
-                        hit.provenance.get("retrieval_source_strategy", "fts"),
-                    )
-                    if provenance_source_strategy != "fts":
-                        raise ValueError(f"unsupported retrieval provenance strategy: {provenance_source_strategy}")
-                    combined.append(hit)
-                    continue
-                if isinstance(hit, dict):
-                    provenance = hit.get("provenance", {})
-                    if not isinstance(provenance, dict):
-                        provenance = {}
-                    source_strategy = str(
-                        hit.get(
-                            "source_strategy",
-                            hit.get(
-                                "retrieval_source_strategy",
-                                provenance.get("source_strategy", provenance.get("retrieval_source_strategy", "fts")),
-                            ),
-                        )
-                    )
-                    if source_strategy != "fts":
-                        raise ValueError(f"unsupported retrieval strategy: {source_strategy}")
-                    provenance_source_strategy = provenance.get(
-                        "source_strategy",
-                        provenance.get("retrieval_source_strategy", "fts"),
-                    )
-                    if provenance_source_strategy != "fts":
-                        raise ValueError(f"unsupported retrieval provenance strategy: {provenance_source_strategy}")
-                    combined.append(
-                        RetrievalHit(
-                            doc_id=str(hit["doc_id"]),
-                            excerpt_id=hit.get("excerpt_id"),
-                            excerpt_text=hit.get("excerpt_text"),
-                            span=dict(hit.get("span", {})),
-                            title_hint=hit.get("title_hint"),
-                            score=float(hit.get("score", 0.0)),
-                            source_strategy="fts",
-                            rationale=hit.get("rationale"),
-                            node_path=hit.get("node_path"),
-                            provenance=dict(provenance),
-                        )
-                    )
-        with_excerpt = [hit for hit in combined if hit.excerpt_id is not None]
-        without_excerpt = [hit for hit in combined if hit.excerpt_id is None]
-        ordered = sorted(with_excerpt, key=self._hit_sort_key) + sorted(without_excerpt, key=self._hit_sort_key)
-        seen: set[str] = set()
-        out: list[RetrievalHit] = []
-        for hit in ordered:
-            dedupe_key = hit.excerpt_id if hit.excerpt_id is not None else f"doc:{hit.doc_id}:{hit.source_strategy}"
-            if dedupe_key in seen:
-                continue
-            seen.add(dedupe_key)
-            out.append(hit)
-            if len(out) >= max_results:
-                break
-        return self._with_final_output_ranks(out)
 
-    @staticmethod
-    def _with_final_output_ranks(hits: list[RetrievalHit]) -> list[RetrievalHit]:
-        """Align hit provenance ranks with the final deduped output order."""
-
-        ranked: list[RetrievalHit] = []
-        for rank, hit in enumerate(hits, start=1):
-            provenance = dict(hit.provenance)
-            provenance["rank"] = rank
-            ranked.append(replace(hit, provenance=provenance, score=round(1.0 / rank, 3)))
-        return ranked
-
-    @staticmethod
-    def _with_run_provenance(
+    def _filter_vector_hits_to_candidates(
+        self,
         hits: list[RetrievalHit],
         *,
-        query: RetrievalQuery,
-        query_fingerprint: str,
-        retrieval_policy: dict[str, object],
-        candidate_doc_count: int,
-        candidate_resolution: dict[str, object],
-        fts_shortlist_doc_ids: tuple[str, ...],
+        candidate_doc_ids: tuple[str, ...],
     ) -> list[RetrievalHit]:
-        enriched: list[RetrievalHit] = []
+        """Keep vector results inside the candidate set, plus those whose document is not retrievable.
+
+        Hits for documents outside the candidate set are dropped unless the
+        document is not retrievable; those pass through so that the lifecycle
+        suppression step can account for them.  The pipeline ranks only the
+        hits inside the candidate set (_vector_hits_inside_candidates).
+        """
+
+        allowed_doc_ids = {self._normalize_and_validate_doc_id(doc_id) for doc_id in candidate_doc_ids}
+        if not allowed_doc_ids:
+            return []
+        filtered: list[RetrievalHit] = []
+        # One fresh read, taken after the vector strategy answered and only
+        # when a hit falls outside the candidates, decides every such hit.
+        fresh_meta: dict[str, dict[str, object]] | None = None
         for hit in hits:
-            provenance = dict(hit.provenance)
-            provenance.update(
+            try:
+                doc_id = self._normalize_and_validate_doc_id(hit.doc_id)
+            except (TypeError, ValueError):
+                continue
+            if doc_id in allowed_doc_ids:
+                filtered.append(hit)
+                continue
+            if fresh_meta is None:
+                fresh_meta = self._verified_doc_meta()
+            if not self._doc_meta_is_retrievable(fresh_meta.get(doc_id)):
+                filtered.append(hit)
+        return filtered
+
+    def _vector_hits_inside_candidates(
+        self,
+        hits: list[RetrievalHit],
+        *,
+        candidate_doc_ids: tuple[str, ...],
+    ) -> list[RetrievalHit]:
+        """Keep the vector hits whose document is in the candidate set."""
+
+        allowed_doc_ids = {self._normalize_and_validate_doc_id(doc_id) for doc_id in candidate_doc_ids}
+        inside: list[RetrievalHit] = []
+        for hit in hits:
+            try:
+                doc_id = self._normalize_and_validate_doc_id(hit.doc_id)
+            except (TypeError, ValueError):
+                continue
+            if doc_id in allowed_doc_ids:
+                inside.append(hit)
+        return inside
+
+    def _vector_candidate_filter_snapshot(
+        self,
+        raw_hits: list[RetrievalHit],
+        *,
+        accepted_hits: list[RetrievalHit],
+        candidate_doc_ids: tuple[str, ...],
+    ) -> dict[str, object]:
+        canonical_candidate_doc_ids = sorted(
+            {self._normalize_and_validate_doc_id(doc_id) for doc_id in candidate_doc_ids}
+        )
+        allowed_doc_ids = set(canonical_candidate_doc_ids)
+
+        def canonical_hit_doc_id(hit: RetrievalHit) -> str:
+            """Keep vector-filter evidence aligned with merged-hit identity.
+
+            A vector strategy can return a valid document ID with surrounding
+            whitespace.  Ranking normalizes that value later, so this audit-facing
+            snapshot must do the same or equivalent retrievals receive different
+            provenance fingerprints.
+            """
+
+            try:
+                return self._normalize_and_validate_doc_id(hit.doc_id)
+            except (TypeError, ValueError):
+                return str(hit.doc_id)
+
+        candidate_accepted_hits: list[RetrievalHit] = []
+        lifecycle_passthrough_hits_by_lifecycle: dict[
+            tuple[str, str, str, str | None, str], dict[str, object]
+        ] = {}
+        accepted_keys: set[tuple[str, str | None, str]] = set()
+        lifecycle_passthrough_hit_keys: set[tuple[str, str | None, str]] = set()
+        fresh_meta = self._verified_doc_meta() if accepted_hits else {}
+        for hit in accepted_hits:
+            hit_key = (canonical_hit_doc_id(hit), hit.excerpt_id, hit.source_strategy)
+            try:
+                doc_id = self._normalize_and_validate_doc_id(hit.doc_id)
+            except (TypeError, ValueError):
+                continue
+            # Candidate membership is a snapshot taken before the vector query.
+            # Re-read lifecycle state before labeling the vector result accepted:
+            # a document may be trashed or logically deleted between those two
+            # operations.  The raw hit remains in the strategy run so the later
+            # lifecycle-suppression audit can account for it, but this candidate
+            # filter must not claim that it was eligible for ranking.  Keep
+            # both the eligibility decision and its audit evidence bound to
+            # this one metadata read: a lifecycle update between two reads
+            # would make provenance describe a different transition than the
+            # one that suppressed this vector hit.
+            doc_meta = fresh_meta.get(doc_id)
+            lifecycle_status = (
+                "missing" if doc_meta is None else self._doc_lifecycle_status(doc_meta)
+            )
+            if doc_meta is None or lifecycle_status in _RETRIEVAL_EXCLUDED_DOC_LIFECYCLE_STATUSES:
+                lifecycle_transition_fingerprint = (
+                    doc_meta.get("lifecycle_transition_fingerprint")
+                    if doc_meta is not None
+                    and isinstance(doc_meta.get("lifecycle_transition_fingerprint"), str)
+                    else None
+                )
+                lifecycle_key = (
+                    doc_id,
+                    hit.source_strategy,
+                    lifecycle_status,
+                    lifecycle_transition_fingerprint,
+                    "lifecycle_suppression_passthrough",
+                )
+                lifecycle_passthrough_hit_keys.add(hit_key)
+                lifecycle_evidence = {
+                    "doc_id": doc_id,
+                    "excerpt_id": hit.excerpt_id,
+                    "source_strategy": hit.source_strategy,
+                    "lifecycle_status": lifecycle_status,
+                    "lifecycle_transition_fingerprint": lifecycle_transition_fingerprint,
+                    "reason": "lifecycle_suppression_passthrough",
+                }
+                existing_evidence = lifecycle_passthrough_hits_by_lifecycle.get(lifecycle_key)
+                if existing_evidence is None or str(lifecycle_evidence["excerpt_id"]) < str(
+                    existing_evidence["excerpt_id"]
+                ):
+                    lifecycle_passthrough_hits_by_lifecycle[lifecycle_key] = lifecycle_evidence
+                continue
+            if doc_id in allowed_doc_ids:
+                if hit_key in accepted_keys:
+                    continue
+                accepted_keys.add(hit_key)
+                candidate_accepted_hits.append(hit)
+                continue
+        lifecycle_passthrough_hits = list(lifecycle_passthrough_hits_by_lifecycle.values())
+        rejected_hits: list[dict[str, object]] = []
+        for hit in raw_hits:
+            hit_key = (canonical_hit_doc_id(hit), hit.excerpt_id, hit.source_strategy)
+            if hit_key in accepted_keys or hit_key in lifecycle_passthrough_hit_keys:
+                continue
+            rejected_hits.append(
                 {
-                    "query_scope": query.scope,
-                    "query_intent": query.intent,
-                    "query_date_range": list(query.constraints.date_range)
-                    if query.constraints.date_range is not None
-                    else None,
-                    "query_fingerprint": query_fingerprint,
-                    "candidate_doc_count": candidate_doc_count,
-                    "candidate_resolution": copy.deepcopy(candidate_resolution),
-                    "fts_shortlist_doc_ids": list(fts_shortlist_doc_ids),
-                    "retrieval_backend": retrieval_policy["retrieval_backend"],
-                    "retrieval_mode": retrieval_policy["retrieval_mode"],
-                    "retrieval_policy": copy.deepcopy(retrieval_policy),
-                    "source_strategy": primary_strategy_id(),
-                    "retrieval_source_strategy": primary_strategy_id(),
+                    "doc_id": canonical_hit_doc_id(hit),
+                    "excerpt_id": hit.excerpt_id,
+                    "source_strategy": hit.source_strategy,
+                    "reason": "outside_candidate_set",
                 }
             )
-            enriched.append(replace(hit, provenance=provenance))
-        return enriched
+        return {
+            "mode": "candidate_constrained_vector_hits",
+            # This is provenance for a candidate set, rather than an ordered
+            # ranking. Canonicalize every list-valued field so vector-adapter
+            # result order cannot change fingerprints or audit payloads.
+            "candidate_doc_ids": canonical_candidate_doc_ids,
+            "candidate_doc_count": len(canonical_candidate_doc_ids),
+            "raw_hit_count": len(raw_hits),
+            "accepted_hit_count": len(candidate_accepted_hits),
+            "rejected_hit_count": len(rejected_hits),
+            "lifecycle_passthrough_hit_count": len(lifecycle_passthrough_hits),
+            "accepted_doc_ids": sorted({canonical_hit_doc_id(hit) for hit in candidate_accepted_hits}),
+            "rejected_doc_ids": sorted(
+                {
+                    str(item["doc_id"])
+                    for item in rejected_hits
+                    if isinstance(item.get("doc_id"), str) and item.get("doc_id")
+                }
+            ),
+            "lifecycle_passthrough_doc_ids": sorted(
+                {
+                    str(item["doc_id"])
+                    for item in lifecycle_passthrough_hits
+                    if isinstance(item.get("doc_id"), str) and item.get("doc_id")
+                }
+            ),
+            "rejected_hits": sorted(
+                rejected_hits,
+                key=lambda item: (
+                    str(item["doc_id"]),
+                    str(item["excerpt_id"]),
+                    str(item["source_strategy"]),
+                    str(item["reason"]),
+                ),
+            ),
+            "lifecycle_passthrough_hits": sorted(
+                lifecycle_passthrough_hits,
+                key=lambda item: (
+                    str(item["doc_id"]),
+                    str(item["excerpt_id"]),
+                    str(item["source_strategy"]),
+                    str(item["lifecycle_status"]),
+                    str(item["lifecycle_transition_fingerprint"]),
+                    str(item["reason"]),
+                ),
+            ),
+        }
+
+    def _lifecycle_suppression_snapshot(self, runs: list[StrategyRun]) -> dict[str, object]:
+        meta = self._verified_doc_meta() if any(run.hits for run in runs) else {}
+        suppressed: list[dict[str, object]] = []
+        suppressed_keys: set[tuple[str, str, str | None, str, str | None, str]] = set()
+        for run in runs:
+            for hit in run.hits:
+                if not isinstance(hit, RetrievalHit):
+                    raise TypeError("retrieval hit must be a RetrievalHit")
+                doc_id_value = hit.doc_id
+                if doc_id_value is None:
+                    continue
+                try:
+                    doc_id = self._normalize_and_validate_doc_id(str(doc_id_value))
+                except ValueError:
+                    continue
+                doc_meta = meta.get(doc_id)
+                lifecycle_status = "missing" if doc_meta is None else self._doc_lifecycle_status(doc_meta)
+                if doc_meta is not None and lifecycle_status not in _RETRIEVAL_EXCLUDED_DOC_LIFECYCLE_STATUSES:
+                    continue
+                lifecycle_transition_fingerprint = (
+                    doc_meta.get("lifecycle_transition_fingerprint")
+                    if doc_meta is not None
+                    and isinstance(doc_meta.get("lifecycle_transition_fingerprint"), str)
+                    else None
+                )
+                excerpt_id_value = hit.excerpt_id
+                try:
+                    excerpt_id = (
+                        self._normalize_excerpt_id(excerpt_id_value)
+                        if excerpt_id_value is not None
+                        else None
+                    )
+                except (TypeError, ValueError):
+                    # The excluded hit is still useful lifecycle evidence even
+                    # when its strategy supplied an invalid chunk identity.
+                    excerpt_id = None
+                suppression_key = (
+                    doc_id,
+                    run.strategy_id,
+                    excerpt_id,
+                    lifecycle_status,
+                    lifecycle_transition_fingerprint,
+                    "suppressed_non_retrievable_hit",
+                )
+                if suppression_key in suppressed_keys:
+                    continue
+                suppressed_keys.add(suppression_key)
+                suppressed.append(
+                    {
+                        "doc_id": doc_id,
+                        "strategy_id": run.strategy_id,
+                        # Preserve the source chunk that was suppressed. This
+                        # lets lifecycle audit evidence distinguish multiple
+                        # excluded chunks from the same document without
+                        # exposing their content.
+                        "excerpt_id": excerpt_id,
+                        "lifecycle_status": lifecycle_status,
+                        # A lifecycle status alone cannot identify the durable
+                        # transition that made this source ineligible. Preserve
+                        # its fingerprint so suppression provenance can be
+                        # correlated with the lifecycle audit event without
+                        # exposing document content.
+                        "lifecycle_transition_fingerprint": lifecycle_transition_fingerprint,
+                        "reason": "suppressed_non_retrievable_hit",
+                    }
+                )
+        # Vector adapters may return equally valid excluded hits in an arbitrary
+        # order.  Keep suppression provenance stable so it can be compared and
+        # audited across identical retrieval attempts.
+        suppressed.sort(
+            key=lambda item: (
+                str(item["doc_id"]),
+                str(item["strategy_id"]),
+                str(item["excerpt_id"]),
+                str(item["lifecycle_status"]),
+                str(item["lifecycle_transition_fingerprint"]),
+                str(item["reason"]),
+            )
+        )
+        suppressed_doc_ids = sorted({str(item["doc_id"]) for item in suppressed})
+        return {
+            "mode": "suppress_non_retrievable_hits",
+            "suppressed_hit_count": len(suppressed),
+            "suppressed_doc_ids": suppressed_doc_ids,
+            "suppressed_docs": suppressed,
+        }
+
 
     @staticmethod
     def _with_result_fingerprint(
-        hits: list[RetrievalHit],
+        hits: list[_RankedHit],
         *,
         result_fingerprint: str,
-    ) -> list[RetrievalHit]:
-        enriched: list[RetrievalHit] = []
-        for hit in hits:
-            provenance = dict(hit.provenance)
-            provenance["result_fingerprint"] = result_fingerprint
-            enriched.append(replace(hit, provenance=provenance))
-        return enriched
-
-    @staticmethod
-    def _with_doc_result_fingerprint(
-        doc_hits: list[RetrievalDocHit],
-        *,
-        result_fingerprint: str,
-    ) -> list[RetrievalDocHit]:
-        enriched: list[RetrievalDocHit] = []
-        for doc_hit in doc_hits:
-            provenance = dict(doc_hit.provenance)
-            provenance["result_fingerprint"] = result_fingerprint
-            enriched.append(replace(doc_hit, provenance=provenance))
-        return enriched
+    ) -> list[_RankedHit]:
+        return [
+            replace(hit, provenance={**hit.provenance, "result_fingerprint": result_fingerprint})
+            for hit in hits
+        ]
 
     def _build_doc_hits(
         self,
@@ -2741,28 +1823,37 @@ class RetrievalService:
         query_fingerprint: str | None,
         retrieval_policy: dict[str, object],
         candidate_doc_count: int | None = None,
-        candidate_resolution: dict[str, object] | None = None,
-        fts_shortlist_doc_ids: tuple[str, ...] = (),
-    ) -> list[RetrievalDocHit]:
-        meta = self._load_doc_meta()
-        grouped: dict[str, list[RetrievalHit]] = {}
+        candidate_evidence: CandidateEvidenceRef | None = None,
+    ) -> tuple[list[RetrievalDocHit], list[RetrievalHit]]:
+        """Group hits by document into document hits.
+
+        Returns the document hits and copies of the given hits, in their
+        order, whose provenance carries the document fingerprint and the
+        document source record.  The given hits are not changed.
+        """
+        meta = self._verified_doc_meta() if hits else {}
+        hits = [hit for hit in hits if self._hit_matches_current_version(hit, meta.get(hit.doc_id, {}))]
+        grouped: dict[str, list[int]] = {}
         doc_order: list[str] = []
-        for hit in hits:
+        for index, hit in enumerate(hits):
             if hit.doc_id not in grouped:
                 doc_order.append(hit.doc_id)
-            grouped.setdefault(hit.doc_id, []).append(hit)
+            grouped.setdefault(hit.doc_id, []).append(index)
+        enriched_hits: list[RetrievalHit] = list(hits)
 
         doc_hits: list[RetrievalDocHit] = []
         for doc_id in doc_order:
             doc_meta = meta.get(doc_id, {})
-            doc_hit_list = grouped[doc_id]
+            doc_hit_list = [hits[index] for index in grouped[doc_id]]
             top_hit = doc_hit_list[0]
+            top_source_strategy = top_hit.source_strategy
             doc_rank = len(doc_hits) + 1
             doc_type = str(doc_meta.get("doc_type", ""))
+            lifecycle_status = self._doc_lifecycle_status(doc_meta)
             top_excerpt_fingerprint = str(top_hit.provenance.get("excerpt_fingerprint", ""))
             top_excerpt_lookup_fingerprint = str(top_hit.provenance.get("excerpt_lookup_fingerprint", ""))
             top_excerpt_text_hash = str(
-                top_hit.provenance.get("excerpt_text_hash") or top_hit.provenance.get("hash") or ""
+                _provenance_text_hash(top_hit.provenance) or ""
             )
             top_basket_item_id = _basket_item_id_for_excerpt(
                 source_strategy=top_hit.source_strategy,
@@ -2770,12 +1861,12 @@ class RetrievalService:
             )
             top_excerpt_text_length = len(top_hit.excerpt_text or "")
             source_hash = self._doc_source_hash(doc_id, doc_meta=doc_meta)
-            doc_identity_fingerprint = self._build_doc_identity_fingerprint(
+            doc_identity_fingerprint = _fp.build_doc_identity_fingerprint(
                 doc_id=doc_id,
                 source_hash=source_hash,
                 doc_type=doc_type,
             )
-            doc_fingerprint = self._stable_fingerprint(
+            doc_fingerprint = _fp.stable_fingerprint(
                 {
                     "doc_id": doc_id,
                     "source_hash": source_hash,
@@ -2785,25 +1876,43 @@ class RetrievalService:
                     "query_fingerprint": query_fingerprint,
                 }
             )
-            doc_source_record = self._doc_source_record_from_values(
-                doc_id=doc_id,
-                doc_type=doc_type,
-                source_type=doc_type,
-                title_hint=top_hit.title_hint,
-                source_hash=source_hash,
-                doc_fingerprint=doc_fingerprint,
-                doc_identity_fingerprint=doc_identity_fingerprint,
-                source_strategy=primary_strategy_id(),
-                retrieval_source_strategy=primary_strategy_id(),
-                retrieval_backend=str(retrieval_policy["retrieval_backend"]),
-                retrieval_mode=cast(str, retrieval_policy["retrieval_mode"]),
-            )
-            for hit in doc_hit_list:
-                hit.provenance["doc_fingerprint"] = doc_fingerprint
-                hit.provenance["doc_source_record"] = copy.deepcopy(doc_source_record)
-                hit.provenance["doc_source_record_fingerprint"] = doc_source_record[
-                    "doc_source_record_fingerprint"
-                ]
+            top_document_provenance: DocumentExcerptProvenance | None = None
+            for index, hit in zip(grouped[doc_id], doc_hit_list):
+                hit_doc_source_record = self._doc_source_record_from_values(
+                    doc_id=doc_id,
+                    doc_type=doc_type,
+                    source_type=doc_type,
+                    title_hint=hit.title_hint,
+                    source_hash=source_hash,
+                    doc_fingerprint=doc_fingerprint,
+                    doc_identity_fingerprint=doc_identity_fingerprint,
+                    lifecycle_status=lifecycle_status,
+                    # The strategy that found this excerpt, which the
+                    # promotion check recomputes from the hit itself.
+                    source_strategy=hit.source_strategy,
+                    retrieval_source_strategy=hit.source_strategy,
+                    retrieval_backend=str(retrieval_policy["retrieval_backend"]),
+                    retrieval_mode=cast(str, retrieval_policy["retrieval_mode"]),
+                    doc_version=_first_optional_ref_text(hit.provenance.get("doc_version"), doc_meta.get("doc_version")),
+                    block_id=_first_optional_ref_text(doc_meta.get("block_id")),
+                    anchor_id=_first_optional_ref_text(doc_meta.get("anchor_id")),
+                    chunk_id=_first_optional_ref_text(doc_meta.get("chunk_id")),
+                    model_run_id=_first_optional_ref_text(hit.provenance.get("model_run_id"), doc_meta.get("model_run_id")),
+                    accepted_model_run_id=_first_optional_ref_text(
+                        hit.provenance.get("accepted_model_run_id"), doc_meta.get("accepted_model_run_id")
+                    ),
+                )
+                document_provenance = DocumentExcerptProvenance(
+                    doc_fingerprint=doc_fingerprint,
+                    doc_source_record=hit_doc_source_record,
+                )
+                if top_document_provenance is None:
+                    top_document_provenance = document_provenance
+                enriched_hits[index] = replace(
+                    hit,
+                    provenance={**hit.provenance, **document_provenance.to_dict()},
+                )
+            assert top_document_provenance is not None
             doc_hits.append(
                 RetrievalDocHit(
                     doc_id=doc_id,
@@ -2811,55 +1920,54 @@ class RetrievalService:
                     source_hash=source_hash,
                     top_excerpt_id=top_hit.excerpt_id,
                     top_score=top_hit.score,
-                    source_strategy="fts",
+                    source_strategy=top_source_strategy,
                     excerpt_count=len(doc_hit_list),
-                    provenance={
-                        "doc_id": doc_id,
-                        "source_hash": source_hash,
-                        "doc_type": doc_type,
-                        "source_type": doc_type,
-                        "query_fingerprint": query_fingerprint,
-                        "fts_match_query_fingerprint": top_hit.provenance.get("fts_match_query_fingerprint"),
-                        "excerpt_ids": [hit.excerpt_id for hit in doc_hit_list if hit.excerpt_id is not None],
-                        "top_excerpt_id": top_hit.excerpt_id,
-                        "top_basket_item_id": top_basket_item_id,
-                        "top_excerpt_hash": top_hit.provenance.get("hash"),
-                        "top_excerpt_text_hash": top_excerpt_text_hash,
-                        "top_excerpt_text_length": top_excerpt_text_length,
-                        "top_excerpt_fingerprint": top_excerpt_fingerprint,
-                        "top_excerpt_lookup_fingerprint": top_excerpt_lookup_fingerprint,
-                        "top_excerpt_span": top_hit.provenance.get("span"),
-                        "top_matched_terms": top_hit.provenance.get("matched_terms"),
-                        "top_match_count": top_hit.provenance.get("match_count"),
-                        "top_excerpt_rank": top_hit.provenance.get("rank"),
-                        "top_fts_rank": top_hit.provenance.get("fts_rank"),
-                        "top_fts_match_query_fingerprint": top_hit.provenance.get("fts_match_query_fingerprint"),
-                        "retrieval_backend": top_hit.provenance.get(
+                    provenance=DocHitProvenance(
+                        doc_id=doc_id,
+                        source_hash=source_hash,
+                        doc_type=doc_type,
+                        lifecycle_status=lifecycle_status,
+                        lifecycle_updated_at=doc_meta.get("lifecycle_updated_at"),
+                        lifecycle_transition_fingerprint=doc_meta.get("lifecycle_transition_fingerprint"),
+                        lifecycle_transition_source_hash=doc_meta.get("lifecycle_transition_source_hash"),
+                        lifecycle_previous_status=doc_meta.get("lifecycle_previous_status"),
+                        query_fingerprint=query_fingerprint,
+                        fts_match_query_fingerprint=top_hit.provenance.get("fts_match_query_fingerprint"),
+                        excerpt_ids=tuple(hit.excerpt_id for hit in doc_hit_list if hit.excerpt_id is not None),
+                        top_excerpt_id=top_hit.excerpt_id,
+                        top_basket_item_id=top_basket_item_id,
+                        top_excerpt_hash=top_hit.provenance.get("hash"),
+                        top_excerpt_text_hash=top_excerpt_text_hash,
+                        top_excerpt_text_length=top_excerpt_text_length,
+                        top_excerpt_fingerprint=top_excerpt_fingerprint,
+                        top_excerpt_lookup_fingerprint=top_excerpt_lookup_fingerprint,
+                        top_excerpt_span=top_hit.provenance.get("span"),
+                        top_matched_terms=top_hit.provenance.get("matched_terms"),
+                        top_match_count=top_hit.provenance.get("match_count"),
+                        top_excerpt_rank=top_hit.provenance.get("rank"),
+                        top_source_strategy=top_source_strategy,
+                        top_fts_rank=top_hit.provenance.get("fts_rank"),
+                        top_strategy_score=top_hit.provenance.get("strategy_score"),
+                        retrieval_backend=top_hit.provenance.get(
                             "retrieval_backend",
                             cast(str, retrieval_policy["retrieval_backend"]),
                         ),
-                        "retrieval_policy": dict(retrieval_policy),
-                        "doc_rank": doc_rank,
-                        "doc_identity_fingerprint": doc_identity_fingerprint,
-                        "doc_fingerprint": doc_fingerprint,
-                        "doc_source_record": doc_source_record,
-                        "doc_source_record_fingerprint": doc_source_record[
-                            "doc_source_record_fingerprint"
-                        ],
-                        "excerpt_count": len(doc_hit_list),
-                        "source_strategy": primary_strategy_id(),
-                        "retrieval_source_strategy": primary_strategy_id(),
-                        "retrieval_mode": cast(str, retrieval_policy["retrieval_mode"]),
-                        "query_scope": query.scope,
-                        "query_intent": query.intent,
-                        "query_date_range": list(query.constraints.date_range) if query.constraints.date_range is not None else None,
-                        "candidate_doc_count": candidate_doc_count,
-                        "candidate_resolution": copy.deepcopy(candidate_resolution),
-                        "fts_shortlist_doc_ids": list(fts_shortlist_doc_ids),
-                    },
+                        retrieval_policy=retrieval_policy,
+                        doc_rank=doc_rank,
+                        doc_identity_fingerprint=doc_identity_fingerprint,
+                        doc_fingerprint=doc_fingerprint,
+                        doc_source_record=top_document_provenance.doc_source_record,
+                        excerpt_count=len(doc_hit_list),
+                        retrieval_mode=cast(str, retrieval_policy["retrieval_mode"]),
+                        query_scope=query.scope,
+                        query_intent=query.intent,
+                        query_date_range=query.constraints.date_range,
+                        candidate_doc_count=candidate_doc_count,
+                        candidate_evidence=candidate_evidence,
+                    ).to_dict(),
                 )
             )
-        return doc_hits
+        return doc_hits, enriched_hits
 
     def _build_retrieval_manifest(
         self,
@@ -2868,89 +1976,68 @@ class RetrievalService:
         *,
         retrieval_policy: dict[str, object],
         fts_match_query_fingerprint: str,
+        lifecycle_filter: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        doc_fingerprints = _present_text_values(doc_hit.provenance.get("doc_fingerprint") for doc_hit in doc_hits)
-        doc_identity_fingerprints = _present_text_values(
-            doc_hit.provenance.get("doc_identity_fingerprint") for doc_hit in doc_hits
-        )
-        doc_source_record_fingerprints = _present_text_values(
-            doc_hit.provenance.get("doc_source_record_fingerprint") for doc_hit in doc_hits
-        )
-        top_excerpt_fingerprints = _present_text_values(
-            doc_hit.provenance.get("top_excerpt_fingerprint") for doc_hit in doc_hits
-        )
-        top_basket_item_ids = _present_text_values(
-            doc_hit.provenance.get("top_basket_item_id") for doc_hit in doc_hits
-        )
-        top_excerpt_lookup_fingerprints = _present_text_values(
-            doc_hit.provenance.get("top_excerpt_lookup_fingerprint")
-            for doc_hit in doc_hits
-        )
-        top_excerpt_text_hashes = _present_text_values(
-            doc_hit.provenance.get("top_excerpt_text_hash") for doc_hit in doc_hits
-        )
-        excerpt_fingerprints = _present_text_values(
-            hit.provenance.get("excerpt_fingerprint") for hit in hits if hit.excerpt_id is not None
-        )
-        excerpt_lookup_fingerprints = _present_text_values(
-            hit.provenance.get("excerpt_lookup_fingerprint")
+        documents = [
+            (hit, DocumentFingerprintClaims.read(hit.provenance)) for hit in doc_hits
+        ]
+        excerpts = [
+            (hit, ExcerptFingerprintClaims.read(hit.provenance))
             for hit in hits
             if hit.excerpt_id is not None
-        )
-        excerpt_text_hashes = _present_text_values(
-            hit.provenance.get("excerpt_text_hash") or hit.provenance.get("hash")
-            for hit in hits
-            if hit.excerpt_id is not None
+        ]
+        fingerprint_lists = _hit_fingerprint_lists(
+            [claims for _, claims in documents],
+            [claims for _, claims in excerpts],
         )
         basket_item_ids = _basket_item_ids_from_hits(hits)
-        doc_hits_fingerprint = self._stable_fingerprint(
+        doc_hits_fingerprint = _fp.stable_fingerprint(
             [
                 {
                     "doc_id": doc_hit.doc_id,
-                    "doc_fingerprint": doc_hit.provenance.get("doc_fingerprint"),
-                    "doc_identity_fingerprint": doc_hit.provenance.get("doc_identity_fingerprint"),
-                    "doc_source_record_fingerprint": doc_hit.provenance.get("doc_source_record_fingerprint"),
-                    "doc_rank": doc_hit.provenance.get("doc_rank"),
+                    "doc_fingerprint": claims.doc_fingerprint,
+                    "doc_identity_fingerprint": claims.doc_identity_fingerprint,
+                    "doc_source_record_fingerprint": claims.doc_source_record_fingerprint,
+                    "doc_rank": claims.doc_rank,
                     "excerpt_count": doc_hit.excerpt_count,
                     "source_strategy": doc_hit.source_strategy,
-                    "top_basket_item_id": doc_hit.provenance.get("top_basket_item_id"),
-                    "top_excerpt_fingerprint": doc_hit.provenance.get("top_excerpt_fingerprint"),
-                    "top_excerpt_lookup_fingerprint": doc_hit.provenance.get("top_excerpt_lookup_fingerprint"),
+                    "top_basket_item_id": claims.top_basket_item_id,
+                    "top_excerpt_fingerprint": claims.top_excerpt_fingerprint,
+                    "top_excerpt_lookup_fingerprint": claims.top_excerpt_lookup_fingerprint,
                     "top_excerpt_id": doc_hit.top_excerpt_id,
                 }
-                for doc_hit in doc_hits
+                for doc_hit, claims in documents
             ]
         )
-        excerpt_hits_fingerprint = self._stable_fingerprint(
+        excerpt_hits_fingerprint = _fp.stable_fingerprint(
             [
                 {
                     "doc_id": hit.doc_id,
-                    "excerpt_fingerprint": hit.provenance.get("excerpt_fingerprint"),
+                    "excerpt_fingerprint": claims.excerpt_fingerprint,
                     "excerpt_id": hit.excerpt_id,
-                    "excerpt_text_hash": hit.provenance.get("excerpt_text_hash") or hit.provenance.get("hash"),
-                    "rank": hit.provenance.get("rank"),
+                    "excerpt_text_hash": claims.excerpt_text_hash,
+                    "rank": claims.rank,
                     "score": hit.score,
                     "source_strategy": hit.source_strategy,
                 }
-                for hit in hits
-                if hit.excerpt_id is not None
+                for hit, claims in excerpts
             ]
         )
-        return {
+        manifest = {
             "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
             "doc_ids": [doc_hit.doc_id for doc_hit in doc_hits],
-            "doc_fingerprints": doc_fingerprints,
-            "doc_identity_fingerprints": doc_identity_fingerprints,
-            "doc_source_record_fingerprints": doc_source_record_fingerprints,
+            "doc_fingerprints": fingerprint_lists["doc_fingerprints"],
+            "doc_identity_fingerprints": fingerprint_lists["doc_identity_fingerprints"],
+            "doc_source_record_fingerprints": fingerprint_lists["doc_source_record_fingerprints"],
             "top_excerpt_ids": [doc_hit.top_excerpt_id for doc_hit in doc_hits],
-            "top_basket_item_ids": top_basket_item_ids,
-            "top_excerpt_fingerprints": top_excerpt_fingerprints,
-            "top_excerpt_lookup_fingerprints": top_excerpt_lookup_fingerprints,
-            "top_excerpt_text_hashes": top_excerpt_text_hashes,
+            "top_basket_item_ids": fingerprint_lists["top_basket_item_ids"],
+            "top_excerpt_fingerprints": fingerprint_lists["top_excerpt_fingerprints"],
+            "top_excerpt_lookup_fingerprints": fingerprint_lists["top_excerpt_lookup_fingerprints"],
+            "top_excerpt_text_hashes": fingerprint_lists["top_excerpt_text_hashes"],
             "excerpt_ids": [hit.excerpt_id for hit in hits if hit.excerpt_id is not None],
-            "excerpt_fingerprints": excerpt_fingerprints,
-            "excerpt_lookup_fingerprints": excerpt_lookup_fingerprints,
-            "excerpt_text_hashes": excerpt_text_hashes,
+            "excerpt_fingerprints": fingerprint_lists["excerpt_fingerprints"],
+            "excerpt_lookup_fingerprints": fingerprint_lists["excerpt_lookup_fingerprints"],
+            "excerpt_text_hashes": fingerprint_lists["excerpt_text_hashes"],
             "basket_item_ids": basket_item_ids,
             "fts_match_query_fingerprint": fts_match_query_fingerprint,
             "doc_hits_fingerprint": doc_hits_fingerprint,
@@ -2958,6 +2045,66 @@ class RetrievalService:
             "retrieval_policy": dict(retrieval_policy),
             "active_strategy_ids": list(cast(list[str], retrieval_policy["active_strategy_ids"])),
             "deferred_strategy_ids": list(cast(list[str], retrieval_policy["deferred_strategy_ids"])),
+        }
+        if lifecycle_filter is not None:
+            manifest["lifecycle_filter"] = lifecycle_filter
+            manifest["lifecycle_filter_fingerprint"] = _fp.stable_fingerprint(lifecycle_filter)
+            manifest["lifecycle_excluded_doc_count"] = int(lifecycle_filter.get("excluded_doc_count", 0))
+            manifest["lifecycle_excluded_doc_ids"] = list(lifecycle_filter.get("excluded_doc_ids", []))
+        return manifest
+
+    @staticmethod
+    def _manifest_with_basket_item_fingerprints(
+        manifest: dict[str, object],
+        basket_item_fingerprints: list[str],
+    ) -> dict[str, object]:
+        """Return the manifest with the promotion items' basket fingerprints added.
+
+        The result fingerprint covers the manifest without them: each
+        promotion item carries the result fingerprint, so its own fingerprint
+        can only be known after it.  The evidence and the result both store
+        this completed form.
+        """
+        return {**manifest, "basket_item_fingerprints": list(basket_item_fingerprints)}
+
+    # Version 2 keeps the evidence fingerprint and shared search facts at event
+    # level. The manifest carries the ordered lookup and basket fingerprints.
+    # Full citations and promotion items are available in the explicit bundles.
+    _AUDIT_EVIDENCE_OMITTED_KEYS = frozenset(
+        {
+            "doc_citations", "excerpt_citations", "basket_promotion_items",
+            "retrieval_manifest", "candidate_resolution", "fts_shortlist_doc_ids",
+            "query_fingerprint", "fts_match_query_fingerprint", "fts_shortlist_query_fingerprint",
+            "query_scope", "result_fingerprint", "retrieval_evidence_fingerprint",
+            "retrieval_policy", "retrieval_backend", "retrieval_mode", "active_strategy_ids", "deferred_strategy_ids",
+            "caches_used", "doc_hits_fingerprint", "excerpt_hits_fingerprint",
+            "excerpt_lookup_fingerprints", "basket_item_fingerprints",
+        }
+    )
+
+    @classmethod
+    def _audit_retrieval_evidence(cls, evidence: dict[str, object]) -> dict[str, object]:
+        return {key: value for key, value in evidence.items() if key not in cls._AUDIT_EVIDENCE_OMITTED_KEYS}
+
+    @staticmethod
+    def _audit_retrieval_manifest(
+        manifest: dict[str, object], *,
+        audit_lifecycle_filter_fingerprint: object, audit_lifecycle_excluded_doc_count: object,
+    ) -> dict[str, object]:
+        # Lifecycle records and shared search facts are already at event level.
+        omitted = {
+            "lifecycle_filter", "lifecycle_excluded_doc_ids",
+            "fts_match_query_fingerprint", "retrieval_policy", "active_strategy_ids",
+            "deferred_strategy_ids", "doc_hits_fingerprint", "excerpt_hits_fingerprint",
+        }
+        # The caller-visible manifest can omit lifecycle evidence retained in audit.
+        if manifest.get("lifecycle_filter_fingerprint") == audit_lifecycle_filter_fingerprint:
+            omitted.add("lifecycle_filter_fingerprint")
+        if manifest.get("lifecycle_excluded_doc_count") == audit_lifecycle_excluded_doc_count:
+            omitted.add("lifecycle_excluded_doc_count")
+        return {
+            key: value for key, value in manifest.items()
+            if key not in omitted
         }
 
     def _build_retrieval_evidence(
@@ -2970,17 +2117,30 @@ class RetrievalService:
         query_fingerprint: str,
         result_fingerprint: str,
         retrieval_policy: dict[str, object],
+        caches_used: dict[str, bool],
         candidate_doc_count: int | None = None,
         candidate_resolution: dict[str, object] | None = None,
         fts_shortlist_doc_ids: tuple[str, ...] = (),
+        fts_match_query_fingerprint: str,
+        fts_shortlist_query_fingerprint: str,
     ) -> dict[str, object]:
-        fts_match_query_fingerprint = self._fts_match_query_fingerprint(query.query_text)
+        """Build the retrieval evidence from values the pipeline already computed.
+
+        The evidence covers its promotion items. The caller-facing items also
+        carry the resulting evidence fingerprint.
+        """
         doc_citations: list[dict[str, object]] = []
-        for doc_hit in doc_hits:
+        documents, excerpts = read_live_citations(doc_hits, hits, strict=query.constraints.require_citations)
+        citation_status = _citation_status(
+            query.constraints.require_citations,
+            doc_count=len(documents),
+            excerpt_count=len(excerpts),
+        )
+        for doc_hit, claims in documents:
             doc_citations.append(
                 {
                     "doc_id": doc_hit.doc_id,
-                    "doc_type": doc_hit.provenance.get("doc_type"),
+                    "doc_type": claims.doc_type,
                     "source_type": _source_type_from_provenance(doc_hit.provenance),
                     "title_hint": doc_hit.title_hint,
                     "source_hash": doc_hit.source_hash,
@@ -3017,30 +2177,25 @@ class RetrievalService:
         }
 
         excerpt_citations: list[dict[str, object]] = []
-        for hit in hits:
-            if hit.excerpt_id is None:
-                continue
+        for hit, claims in excerpts:
             excerpt_citations.append(
                 {
                     "doc_id": hit.doc_id,
                     "excerpt_id": hit.excerpt_id,
                     "basket_item_id": _basket_item_id_for_excerpt(
-                        source_strategy=hit.provenance.get(
-                            "retrieval_source_strategy",
-                            hit.provenance.get("source_strategy", hit.source_strategy),
-                        ),
+                        source_strategy=claims.strategy or hit.source_strategy,
                         excerpt_id=hit.excerpt_id,
                     ),
-                    "doc_type": hit.provenance.get("doc_type"),
+                    "doc_type": claims.doc_type,
                     "source_type": _source_type_from_provenance(hit.provenance),
                     "title_hint": hit.title_hint,
                     "source_hash": hit.provenance.get("source_hash"),
                     "doc_identity_fingerprint": hit.provenance.get("doc_identity_fingerprint"),
                     "excerpt_text": hit.excerpt_text,
-                    "snippet": _first_optional_text(hit.provenance.get("snippet"), hit.excerpt_text),
+                    "snippet": _first_text_as_stored(hit.provenance.get("snippet"), hit.excerpt_text),
                     "excerpt_fingerprint": hit.provenance.get("excerpt_fingerprint"),
                     "excerpt_lookup_fingerprint": hit.provenance.get("excerpt_lookup_fingerprint"),
-                    "excerpt_text_hash": hit.provenance.get("excerpt_text_hash") or hit.provenance.get("hash"),
+                    "excerpt_text_hash": claims.digest,
                     "query_fingerprint": query_fingerprint,
                     "fts_match_query_fingerprint": hit.provenance.get("fts_match_query_fingerprint"),
                     "result_fingerprint": result_fingerprint,
@@ -3048,7 +2203,7 @@ class RetrievalService:
                     "span": hit.provenance.get("span"),
                     "matched_terms": hit.provenance.get("matched_terms"),
                     "match_count": hit.provenance.get("match_count"),
-                    "rank": hit.provenance.get("rank"),
+                    "rank": claims.final_rank if hit.provenance.get("rank") is not None else None,
                     "fts_rank": hit.provenance.get("fts_rank"),
                     "source_strategy": hit.provenance.get("source_strategy"),
                     "retrieval_source_strategy": hit.provenance.get(
@@ -3060,89 +2215,32 @@ class RetrievalService:
                 }
             )
 
-        query_constraints = RetrievalService._query_constraints_snapshot(query)
-        query_constraints_fingerprint = RetrievalService._stable_fingerprint(query_constraints)
-        basket_promotion_items = [
-            self._with_promotion_item_fingerprint(
-                self._with_basket_item_fingerprint(
-                    {
-                        "item_id": _basket_item_id_for_excerpt(
-                            source_strategy=item["source_strategy"],
-                            excerpt_id=item["excerpt_id"],
-                        ),
-                        "basket_item_id": _basket_item_id_for_excerpt(
-                            source_strategy=item["source_strategy"],
-                            excerpt_id=item["excerpt_id"],
-                        ),
-                        "item_type": "excerpt",
-                        "doc_id": item["doc_id"],
-                        "doc_type": item["doc_type"],
-                        "source_type": _optional_text(item.get("source_type")),
-                        "title_hint": item.get("title_hint"),
-                        "source_hash": item["source_hash"],
-                        "doc_identity_fingerprint": item.get("doc_identity_fingerprint"),
-                        "doc_source_record": self._doc_source_record_from_excerpt_citation(item),
-                        "doc_source_record_fingerprint": self._doc_source_record_from_excerpt_citation(item)[
-                            "doc_source_record_fingerprint"
-                        ],
-                        "excerpt_id": item["excerpt_id"],
-                        "excerpt_text": item.get("excerpt_text"),
-                        "snippet": _first_optional_text(item.get("snippet"), item.get("excerpt_text")),
-                        "excerpt_fingerprint": item["excerpt_fingerprint"],
-                        "excerpt_lookup_fingerprint": item.get("excerpt_lookup_fingerprint"),
-                        "excerpt_text_hash": item["excerpt_text_hash"],
-                        "span": copy.deepcopy(item["span"]),
-                        "doc_rank": item["doc_rank"],
-                        "rank": item["rank"],
-                        "fts_rank": item["fts_rank"],
-                        "matched_terms": copy.deepcopy(item.get("matched_terms")),
-                        "match_count": item.get("match_count"),
-                        "source_strategy": item["source_strategy"],
-                        "retrieval_source_strategy": item.get(
-                            "retrieval_source_strategy",
-                            item["source_strategy"],
-                        ),
-                        "retrieval_backend": item["retrieval_backend"],
-                        "retrieval_mode": item["retrieval_mode"],
-                        "retrieval_policy": copy.deepcopy(retrieval_policy),
-                        "query_scope": query.scope,
-                        "query_intent": query.intent,
-                        "query_constraints": copy.deepcopy(query_constraints),
-                        "query_constraints_fingerprint": query_constraints_fingerprint,
-                        "query_date_range": list(query.constraints.date_range)
-                        if query.constraints.date_range is not None
-                        else None,
-                        "query_fingerprint": query_fingerprint,
-                        "fts_match_query_fingerprint": item.get("fts_match_query_fingerprint"),
-                        "result_fingerprint": result_fingerprint,
-                        "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-                    }
-                )
-            )
-            for item in excerpt_citations
-        ]
+        retrieval_resolution = _first_optional_text(
+            *(hit.provenance.get("retrieval_resolution") for hit in hits)
+        )
+        basket_promotion_items = _promotion._build_evidence_promotion_items(
+            query=query,
+            doc_hits=doc_hits,
+            hits=hits,
+            diagnostics={
+                "query_fingerprint": query_fingerprint,
+                "fts_match_query_fingerprint": fts_match_query_fingerprint,
+                "retrieval_resolution": retrieval_resolution,
+                "lifecycle_filter_fingerprint": retrieval_manifest.get("lifecycle_filter_fingerprint"),
+            },
+            citation_status=citation_status,
+            result_fingerprint=result_fingerprint,
+        )
         basket_promotion_count = len(basket_promotion_items)
 
-        query_constraints = {
-            "max_results": query.constraints.max_results,
-            "doc_types": list(RetrievalService._normalized_doc_types(query.constraints.doc_types)),
-            "date_range": list(query.constraints.date_range)
-            if query.constraints.date_range is not None
-            else None,
-            "require_citations": query.constraints.require_citations,
-            "section_hint": query.constraints.section_hint,
-            "prefer_exact_matches": query.constraints.prefer_exact_matches,
-        }
-        fts_shortlist_query = self._build_fts_shortlist_query(
-            query,
-            max_results=self._fts_shortlist_limit(query.constraints.max_results),
-        )
+        query_constraints = _query_constraints_snapshot(query)
         basket_item_fingerprints = [
             str(item["basket_item_fingerprint"])
             for item in basket_promotion_items
         ]
-        manifest_snapshot = dict(retrieval_manifest)
-        manifest_snapshot["basket_item_fingerprints"] = list(basket_item_fingerprints)
+        manifest_snapshot = self._manifest_with_basket_item_fingerprints(
+            retrieval_manifest, basket_item_fingerprints
+        )
         evidence = {
             "query_fingerprint": query_fingerprint,
             "fts_match_query_fingerprint": fts_match_query_fingerprint,
@@ -3150,29 +2248,22 @@ class RetrievalService:
             "query_scope": query.scope,
             "query_intent": query.intent,
             "query_constraints": query_constraints,
-            "query_constraints_fingerprint": RetrievalService._stable_fingerprint(query_constraints),
-            "fts_shortlist_query_fingerprint": self._query_fingerprint(fts_shortlist_query),
-            "query_date_range": list(query.constraints.date_range)
-            if query.constraints.date_range is not None
-            else None,
+            "query_constraints_fingerprint": _fp.stable_fingerprint(query_constraints),
+            "fts_shortlist_query_fingerprint": fts_shortlist_query_fingerprint,
+            "query_date_range": _date_range_list(query.constraints.date_range),
             "candidate_doc_count": candidate_doc_count,
-            "candidate_resolution": copy.deepcopy(candidate_resolution),
+            "candidate_resolution": candidate_resolution,
             "fts_shortlist_doc_ids": list(fts_shortlist_doc_ids),
             "retrieval_policy": dict(retrieval_policy),
             "retrieval_backend": cast(str, retrieval_policy["retrieval_backend"]),
             "retrieval_mode": cast(str, retrieval_policy["retrieval_mode"]),
             "active_strategy_ids": list(cast(list[str], retrieval_policy["active_strategy_ids"])),
             "deferred_strategy_ids": list(cast(list[str], retrieval_policy["deferred_strategy_ids"])),
+            "caches_used": dict(caches_used),
             "doc_hits_fingerprint": retrieval_manifest.get("doc_hits_fingerprint"),
             "excerpt_hits_fingerprint": retrieval_manifest.get("excerpt_hits_fingerprint"),
             "excerpt_lookup_fingerprints": list(retrieval_manifest.get("excerpt_lookup_fingerprints", [])),
-            "citation_status": {
-                "required": query.constraints.require_citations,
-                "available": bool(hits),
-                "satisfied": (not query.constraints.require_citations) or bool(hits),
-                "doc_count": len(doc_hits),
-                "excerpt_count": len(hits),
-            },
+            "citation_status": dict(citation_status),
             "doc_count": len(doc_hits),
             "excerpt_count": len(hits),
             "doc_citations": doc_citations,
@@ -3184,29 +2275,9 @@ class RetrievalService:
             "basket_item_fingerprints": basket_item_fingerprints,
             "retrieval_manifest": manifest_snapshot,
         }
-        evidence["retrieval_evidence_fingerprint"] = RetrievalService._stable_fingerprint(evidence)
+        evidence["retrieval_evidence_fingerprint"] = _fp.stable_fingerprint(evidence)
         return evidence
 
-    @staticmethod
-    def _doc_source_record_from_excerpt_citation(item: dict[str, object]) -> dict[str, object]:
-        record = {
-            "doc_id": item.get("doc_id"),
-            "doc_type": item.get("doc_type"),
-            "source_type": _optional_text(item.get("source_type")),
-            "title_hint": item.get("title_hint"),
-            "source_hash": item.get("source_hash"),
-            "doc_fingerprint": item.get("doc_fingerprint"),
-            "doc_identity_fingerprint": item.get("doc_identity_fingerprint"),
-            "source_strategy": item.get("source_strategy"),
-            "retrieval_source_strategy": item.get(
-                "retrieval_source_strategy",
-                item.get("source_strategy"),
-            ),
-            "retrieval_backend": item.get("retrieval_backend"),
-            "retrieval_mode": item.get("retrieval_mode"),
-        }
-        record["doc_source_record_fingerprint"] = RetrievalService._stable_fingerprint(record)
-        return record
 
     @staticmethod
     def _build_result_fingerprint(
@@ -3230,114 +2301,8 @@ class RetrievalService:
             "active_strategy_ids": retrieval_manifest.get("active_strategy_ids", []),
             "deferred_strategy_ids": retrieval_manifest.get("deferred_strategy_ids", []),
         }
-        return RetrievalService._stable_fingerprint(payload)
+        return _fp.stable_fingerprint(payload)
 
-    @staticmethod
-    def _doc_source_record_for_hit(
-        hit: RetrievalHit,
-        *,
-        doc_provenance: dict[str, object] | None = None,
-    ) -> dict[str, object]:
-        """Return the minimal doc identity record required to validate FTS promotion."""
-
-        doc_provenance = doc_provenance or {}
-        return RetrievalService._doc_source_record_from_values(
-            doc_id=hit.doc_id,
-            doc_type=hit.provenance.get("doc_type"),
-            source_type=_source_type_from_provenance(hit.provenance),
-            title_hint=hit.title_hint,
-            source_hash=hit.provenance.get("source_hash"),
-            doc_fingerprint=_first_optional_text(
-                hit.provenance.get("doc_fingerprint"),
-                doc_provenance.get("doc_fingerprint"),
-            ),
-            doc_identity_fingerprint=hit.provenance.get("doc_identity_fingerprint"),
-            source_strategy=hit.source_strategy,
-            retrieval_source_strategy=hit.provenance.get(
-                "retrieval_source_strategy",
-                hit.source_strategy,
-            ),
-            retrieval_backend=hit.provenance.get("retrieval_backend"),
-            retrieval_mode=hit.provenance.get("retrieval_mode"),
-        )
-
-    @staticmethod
-    def _doc_source_record_from_values(
-        *,
-        doc_id: object,
-        doc_type: object,
-        source_type: object,
-        title_hint: object,
-        source_hash: object,
-        doc_fingerprint: object,
-        doc_identity_fingerprint: object,
-        source_strategy: object,
-        retrieval_source_strategy: object,
-        retrieval_backend: object,
-        retrieval_mode: object,
-    ) -> dict[str, object]:
-        record = {
-            "doc_id": doc_id,
-            "doc_type": doc_type,
-            "source_type": source_type,
-            "title_hint": title_hint,
-            "source_hash": source_hash,
-            "doc_fingerprint": doc_fingerprint,
-            "doc_identity_fingerprint": doc_identity_fingerprint,
-            "source_strategy": source_strategy,
-            "retrieval_source_strategy": retrieval_source_strategy,
-            "retrieval_backend": retrieval_backend,
-            "retrieval_mode": retrieval_mode,
-        }
-        record["doc_source_record_fingerprint"] = RetrievalService._stable_fingerprint(record)
-        return record
-
-    @staticmethod
-    def _with_basket_item_fingerprint(item: dict[str, object]) -> dict[str, object]:
-        item["basket_item_fingerprint"] = RetrievalService._basket_item_fingerprint(item)
-        return item
-
-    @staticmethod
-    def _with_promotion_item_fingerprint(item: dict[str, object]) -> dict[str, object]:
-        item["promotion_item_fingerprint"] = RetrievalService._stable_fingerprint(
-            {
-                key: value
-                for key, value in item.items()
-                if key != "promotion_item_fingerprint"
-            }
-        )
-        return item
-
-    @staticmethod
-    def _basket_item_fingerprint(item: dict[str, object]) -> str:
-        return RetrievalService._stable_fingerprint(
-            {
-                "item_id": item.get("item_id"),
-                "item_type": item.get("item_type"),
-                "doc_id": item.get("doc_id"),
-                "source_hash": item.get("source_hash"),
-                "doc_identity_fingerprint": item.get("doc_identity_fingerprint"),
-                "doc_source_record_fingerprint": item.get("doc_source_record_fingerprint"),
-                "excerpt_id": item.get("excerpt_id"),
-                "excerpt_fingerprint": item.get("excerpt_fingerprint"),
-                "excerpt_lookup_fingerprint": item.get("excerpt_lookup_fingerprint"),
-                "excerpt_text_hash": item.get("excerpt_text_hash"),
-                "span": item.get("span"),
-                "doc_rank": item.get("doc_rank"),
-                "source_strategy": item.get("source_strategy"),
-                "retrieval_source_strategy": item.get("retrieval_source_strategy"),
-                "rank": item.get("rank"),
-                "fts_rank": item.get("fts_rank"),
-                "matched_terms": item.get("matched_terms"),
-                "match_count": item.get("match_count"),
-                "retrieval_backend": item.get("retrieval_backend"),
-                "retrieval_mode": item.get("retrieval_mode"),
-                "retrieval_policy": item.get("retrieval_policy"),
-                "query_constraints": item.get("query_constraints"),
-                "query_fingerprint": item.get("query_fingerprint"),
-                "result_fingerprint": item.get("result_fingerprint"),
-            }
-        )
 
     def _candidate_docs_from_fts(
         self,
@@ -3346,46 +2311,182 @@ class RetrievalService:
         limit: int,
         date_range: tuple[str, str] | None = None,
         scan_limit: int | None = None,
+        include_excluded: bool = False,
     ) -> tuple[str, ...]:
-        shortlist_query = self._build_fts_shortlist_query(query, max_results=limit)
-        if date_range is None:
-            run = self._fts.retrieve(shortlist_query, candidate_doc_ids=())
-            doc_ids: list[str] = []
-            seen = set()
-            for hit in run.hits:
-                if hit.doc_id in seen:
-                    continue
-                seen.add(hit.doc_id)
-                doc_ids.append(hit.doc_id)
-                if len(doc_ids) >= limit:
-                    break
-            return tuple(doc_ids)
-
-        effective_scan_limit = scan_limit if scan_limit is not None else self._fts_candidate_scan_limit(limit, date_range=date_range)
+        effective_scan_limit = scan_limit if scan_limit is not None else _fts_candidate_scan_limit(
+            limit,
+            date_range=date_range,
+        )
         doc_ids: list[str] = []
         seen: set[str] = set()
-        batch_limit = max(25, min(limit, effective_scan_limit))
+        # Documents withheld beyond the cache's lifecycle record are left out
+        # in SQL once known, as lifecycle exclusions are, so they take no row
+        # of the scan and no slot of the shortlist.
+        withheld_known: set[str] = set()
+        cleared: set[str] = set()
+        batch_limit = max(_FTS_MIN_SHORTLIST_ROWS, min(max(limit, 1), effective_scan_limit))
         while True:
-            run = self._fts.retrieve(
-                self._build_fts_shortlist_query(query, max_results=batch_limit),
-                candidate_doc_ids=(),
+            rows = self._query_fts_candidate_rows(
+                query,
+                limit=batch_limit,
+                include_excluded=include_excluded,
+                **({"withheld_doc_ids": tuple(sorted(withheld_known))} if withheld_known else {}),
             )
-            for hit in run.hits:
-                if hit.doc_id in seen:
+            # Lifecycle and date checks for a batch share one metadata read.
+            batch_meta = (
+                self._retrieval_doc_meta()
+                if rows and (not include_excluded or date_range is not None)
+                else {}
+            )
+            batch_doc_ids: list[str] = []
+            for row in rows:
+                # Candidate rows are written by add_or_update_document with a
+                # normalized id; normalize again so a row that does not hold
+                # one is normalized, or refused, before it is ranked.
+                # Deduplicating before lifecycle checks keeps the shortlist and
+                # its provenance document-based even when equivalent IDs differ
+                # in whitespace.
+                try:
+                    raw_doc_id = row["doc_id"]
+                except (KeyError, TypeError) as exc:
+                    raise ValueError("FTS candidate row is missing doc_id") from exc
+                if not isinstance(raw_doc_id, str):
+                    raise ValueError("FTS candidate row doc_id must be a string")
+                doc_id = self._normalize_and_validate_doc_id(raw_doc_id)
+                if doc_id in seen:
                     continue
-                seen.add(hit.doc_id)
-                if not self._doc_matches_date_range(hit.doc_id, date_range):
+                seen.add(doc_id)
+                doc_meta = batch_meta.get(doc_id)
+                if not include_excluded and not self._doc_meta_is_retrievable(doc_meta):
                     continue
-                doc_ids.append(hit.doc_id)
+                if date_range is not None and not self._doc_meta_matches_date_range(doc_meta, date_range):
+                    continue
+                batch_doc_ids.append(doc_id)
+            # One question per batch, about documents not already answered for.
+            unanswered = tuple(doc_id for doc_id in batch_doc_ids if doc_id not in cleared)
+            newly_withheld = (
+                set(self._withheld_from_retrieval(unanswered)) & set(unanswered)
+                if unanswered and not include_excluded
+                else set()
+            )
+            cleared.update(doc_id for doc_id in unanswered if doc_id not in newly_withheld)
+            for doc_id in batch_doc_ids:
+                if doc_id in newly_withheld:
+                    continue
+                doc_ids.append(doc_id)
                 if len(doc_ids) >= limit:
                     return tuple(doc_ids)
-            if len(run.hits) < batch_limit or batch_limit >= effective_scan_limit:
+            if newly_withheld:
+                # Scan the same number of rows again without them.  The known
+                # set grows on every pass, so this ends.
+                withheld_known.update(newly_withheld)
+                continue
+            if len(rows) < batch_limit or batch_limit >= effective_scan_limit:
                 break
             next_batch_limit = min(effective_scan_limit, max(batch_limit + 1, batch_limit * 2))
             if next_batch_limit == batch_limit:
                 break
             batch_limit = next_batch_limit
         return tuple(doc_ids)
+
+    def _query_fts_candidate_rows(
+        self,
+        query: RetrievalQuery,
+        *,
+        limit: int,
+        include_excluded: bool = False,
+        withheld_doc_ids: tuple[str, ...] = (),
+    ) -> list[sqlite3.Row]:
+        match_query, _query_terms = self._build_fts_match_query(query.query_text)
+        exact_phrase = _fp.normalized_query_text(query.query_text)
+        select_exact_rank, where_sql, params = self._fts_match_filter(
+            query,
+            match_query=match_query,
+            exact_phrase=exact_phrase,
+            scope_doc=self._doc_scope_id(query.scope),
+            include_excluded=include_excluded,
+            withheld_doc_ids=withheld_doc_ids,
+        )
+        return self._query_ranked_fts_rows(
+            "doc_id, char_start",
+            select_exact_rank,
+            where_sql,
+            params,
+            limit=max(1, limit),
+        )
+
+    def _query_ranked_fts_rows(
+        self,
+        columns: str,
+        select_exact_rank: str,
+        where_sql: str,
+        params: list[object],
+        *,
+        limit: int,
+    ) -> list[sqlite3.Row]:
+        """Run the common keyword ranking query with a caller-owned projection."""
+        sql = (
+            f"SELECT {columns}, bm25(fts_entries) AS fts_rank, {select_exact_rank} "
+            "FROM fts_entries "
+            f"WHERE {where_sql} "
+            "ORDER BY exact_rank ASC, fts_rank ASC, doc_id ASC, char_start ASC, char_end ASC, excerpt_id ASC "
+            "LIMIT ?"
+        )
+        return self._query_fts_db(sql, (*params, limit))
+
+    def _fts_match_filter(
+        self,
+        query: RetrievalQuery,
+        *,
+        match_query: str,
+        exact_phrase: str,
+        scope_doc: str | None,
+        candidate_doc_ids: tuple[str, ...] = (),
+        include_excluded: bool = False,
+        withheld_doc_ids: tuple[str, ...] = (),
+    ) -> tuple[str, str, list[object]]:
+        """Build the exact-rank column, WHERE clause and parameters of a keyword query.
+
+        Shared by the keyword hit query and the shortlist candidate query, so
+        both filter by the same rule: the MATCH expression, the excluded
+        documents (unless ``include_excluded``), the document scope or else the
+        candidate documents, and the document types.  ``withheld_doc_ids`` are
+        left out as excluded documents are; only the shortlist passes them.  The exact rank is
+        computed only when exact matches are preferred; otherwise the column is
+        a constant that nothing reads.  The caller appends its LIMIT parameter.
+        """
+
+        if query.constraints.prefer_exact_matches:
+            select_exact_rank = (
+                f"CASE WHEN instr({_SQL_CASEFOLD_FUNCTION}(text), ?) > 0 THEN 0 ELSE 1 END AS exact_rank"
+            )
+        else:
+            select_exact_rank = "0 AS exact_rank"
+        binding_filter = self._fts_source_binding_filter(include_retired=include_excluded)
+        where_clauses = [f"fts_entries MATCH ?{binding_filter}"]
+        params: list[object] = []
+        if query.constraints.prefer_exact_matches:
+            params.append(exact_phrase)
+        params.append(match_query)
+        excluded_doc_ids = self._excluded_retrieval_doc_ids()
+        if excluded_doc_ids and not include_excluded:
+            where_clauses.append(f"doc_id NOT IN {_SQL_DOC_ID_LIST}")
+            params.append(_sql_doc_id_list(excluded_doc_ids))
+        if withheld_doc_ids:
+            where_clauses.append(f"doc_id NOT IN {_SQL_DOC_ID_LIST}")
+            params.append(_sql_doc_id_list(withheld_doc_ids))
+        if scope_doc is not None:
+            where_clauses.append("doc_id = ?")
+            params.append(scope_doc)
+        elif candidate_doc_ids:
+            where_clauses.append(f"doc_id IN {_SQL_DOC_ID_LIST}")
+            params.append(_sql_doc_id_list(candidate_doc_ids))
+        allowed_doc_types = _canonicalize_doc_types(query.constraints.doc_types)
+        if allowed_doc_types:
+            placeholders = ",".join("?" for _ in allowed_doc_types)
+            where_clauses.append(f"lower(doc_type) IN ({placeholders})")
+            params.extend(allowed_doc_types)
+        return select_exact_rank, " AND ".join(where_clauses), params
 
     @staticmethod
     def _build_fts_shortlist_query(query: RetrievalQuery, *, max_results: int) -> RetrievalQuery:
@@ -3396,6 +2497,8 @@ class RetrievalService:
         document set before the final FTS retrieval pass.
         """
 
+        # Built field by field rather than with dataclasses.replace: callers
+        # may pass a query object that only provides these attributes.
         return RetrievalQuery(
             query_text=query.query_text,
             scope=query.scope,
@@ -3411,60 +2514,73 @@ class RetrievalService:
             confidentiality_profile=query.confidentiality_profile,
         )
 
-    @staticmethod
-    def _fts_shortlist_limit(max_results: int) -> int:
-        return max(25, max_results)
 
-    @staticmethod
-    def _fts_candidate_scan_limit(limit: int, *, date_range: tuple[str, str] | None) -> int:
-        if date_range is None:
-            return limit
-        return max(limit, limit * 4, 100)
+    def _candidate_docs_from_scope(self, scope: str, *, fallback: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+        """Return the source and the documents a search may draw from.
 
-    @staticmethod
-    def _hit_sort_key(hit: RetrievalHit) -> tuple[float, str, str, int, int, str]:
-        char_range = hit.span.get("char_range", {}) if isinstance(hit.span, dict) else {}
-        if not isinstance(char_range, dict):
-            char_range = {}
-        return (
-            -hit.score,
-            hit.source_strategy,
-            hit.doc_id,
-            int(char_range.get("start", -1)),
-            int(char_range.get("end", -1)),
-            hit.excerpt_id or "",
-        )
-
-    def _candidate_docs_from_scope(self, scope: str, *, fallback: tuple[str, ...]) -> tuple[str, ...]:
+        A document scope names one document, which the query alone chose, so
+        what the authority withholds is left out of it here.  Otherwise the
+        candidates are the keyword shortlist ``fallback``, which already left
+        out what the authority withholds (_candidate_docs_from_fts).
+        With a document authority and an attached semantic index they are
+        every active document the authority holds whose label the cache can
+        hold: a keyword shortlist cannot discover a purely semantic match.
+        The lifecycle, date and type filters still apply downstream.
+        """
         scope_doc_id = self._doc_scope_id(scope)
+        authority = self.document_authority
         if scope_doc_id is not None:
-            return (scope_doc_id,)
-        if scope.startswith("collection:"):
-            return fallback
-        return fallback
+            candidates = (self._normalize_and_validate_doc_id(scope_doc_id),)
+            withheld = self._withheld_from_retrieval(candidates)
+            return "doc_scope", tuple(doc_id for doc_id in candidates if doc_id not in withheld)
+        if authority is not None and self.vector_strategy is not None and self.vector_strategy.index_attached():
+            return "document_authority", tuple(
+                label for label in authority.active_labels() if self._label_is_representable(label)
+            )
+        return "fts_shortlist", self._canonical_candidate_doc_ids(fallback)
+
+    def _canonical_candidate_doc_ids(self, candidate_doc_ids: tuple[str, ...]) -> tuple[str, ...]:
+        """Validate and stably deduplicate candidate documents for retrieval evidence.
+
+        FTS shortlist rows can contain the same document more than once when a
+        document has multiple matching chunks.  Candidate provenance describes
+        documents, rather than chunks, so duplicate IDs must not inflate the
+        candidate count or lifecycle exclusion evidence.
+        """
+
+        unique_doc_ids: list[str] = []
+        seen_doc_ids: set[str] = set()
+        for doc_id in candidate_doc_ids:
+            normalized_doc_id = self._normalize_and_validate_doc_id(doc_id)
+            if normalized_doc_id in seen_doc_ids:
+                continue
+            seen_doc_ids.add(normalized_doc_id)
+            unique_doc_ids.append(normalized_doc_id)
+        return tuple(unique_doc_ids)
 
     def _candidate_resolution_snapshot(
         self,
         query: RetrievalQuery,
         *,
         query_fingerprint: str,
+        resolution_source: str,
         candidate_doc_ids: tuple[str, ...],
         fts_shortlist_doc_ids: tuple[str, ...],
+        raw_fts_shortlist_doc_ids: tuple[str, ...],
+        lifecycle_filter: dict[str, object],
     ) -> dict[str, object]:
-        scope = query.scope
-        scope_doc_id = RetrievalService._doc_scope_id(scope)
-        if scope_doc_id is not None:
-            resolution_source = "doc_scope"
-        elif scope.startswith("collection:"):
-            resolution_source = "collection_scope"
-        else:
-            resolution_source = "fts_shortlist"
+        # Keep provenance trustworthy even for direct/internal callers that
+        # provide an unnormalized shortlist. Candidate evidence is counted by
+        # document, not by the number of matching FTS chunks.
+        candidate_doc_ids = self._canonical_candidate_doc_ids(candidate_doc_ids)
+        fts_shortlist_doc_ids = self._canonical_candidate_doc_ids(fts_shortlist_doc_ids)
+        raw_fts_shortlist_doc_ids = self._canonical_candidate_doc_ids(raw_fts_shortlist_doc_ids)
         query_filters = {
-            **RetrievalService._query_constraints_snapshot(query),
+            **_query_constraints_snapshot(query),
             "confidentiality_profile": query.confidentiality_profile,
         }
         return {
-            "scope": scope,
+            "scope": query.scope,
             "query_scope": query.scope,
             "query_intent": query.intent,
             "query_fingerprint": query_fingerprint,
@@ -3474,6 +2590,80 @@ class RetrievalService:
             "candidate_doc_count": len(candidate_doc_ids),
             "fts_shortlist_doc_ids": list(fts_shortlist_doc_ids),
             "fts_shortlist_count": len(fts_shortlist_doc_ids),
+            "raw_fts_shortlist_doc_ids": list(raw_fts_shortlist_doc_ids),
+            "raw_fts_shortlist_count": len(raw_fts_shortlist_doc_ids),
+            "lifecycle_filter": lifecycle_filter,
+            "lifecycle_filter_fingerprint": _fp.stable_fingerprint(lifecycle_filter),
+        }
+
+    def _lifecycle_filter_snapshot(
+        self,
+        candidate_doc_ids: tuple[str, ...],
+        *,
+        metadata: dict[str, dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        meta = self._retrieval_doc_meta() if metadata is None else metadata
+        retrievable_doc_ids: list[str] = []
+        excluded_docs: list[dict[str, object]] = []
+        validated_input_doc_ids: list[str] = []
+        canonical_doc_ids = self._canonical_candidate_doc_ids(candidate_doc_ids)
+        allowed_by_cache = tuple(
+            doc_id for doc_id in canonical_doc_ids
+            if self._doc_meta_is_retrievable(meta.get(doc_id)) and "_retired_source_binding" not in meta[doc_id]
+        )
+        withheld = self._withheld_from_retrieval(allowed_by_cache) if allowed_by_cache else set()
+        for norm_doc_id in canonical_doc_ids:
+            validated_input_doc_ids.append(norm_doc_id)
+            doc_meta = meta.get(norm_doc_id)
+            if doc_meta is None:
+                excluded_docs.append(
+                    {
+                        "doc_id": norm_doc_id,
+                        "lifecycle_status": "missing",
+                        "lifecycle_transition_fingerprint": None,
+                        "reason": "missing_doc_metadata",
+                    }
+                )
+                continue
+            lifecycle_status = self._doc_lifecycle_status(doc_meta)
+            if lifecycle_status in _RETRIEVAL_EXCLUDED_DOC_LIFECYCLE_STATUSES:
+                excluded_docs.append(
+                    {
+                        "doc_id": norm_doc_id,
+                        "lifecycle_status": lifecycle_status,
+                        # Keep lifecycle suppression evidence tied to the
+                        # exact durable transition that hid this document.
+                        # The status alone is insufficient once a source has
+                        # been trashed, restored, and trashed again.
+                        "lifecycle_transition_fingerprint": (
+                            doc_meta.get("lifecycle_transition_fingerprint")
+                            if isinstance(doc_meta.get("lifecycle_transition_fingerprint"), str)
+                            else None
+                        ),
+                        "reason": "excluded_lifecycle_status",
+                    }
+                )
+                continue
+            if norm_doc_id in withheld or "_retired_source_binding" in doc_meta:
+                # The cache still calls it current; the canonical store does not
+                # hold it as an active document, so it is not retrievable.
+                excluded_docs.append(
+                    {
+                        "doc_id": norm_doc_id,
+                        "lifecycle_status": lifecycle_status,
+                        "lifecycle_transition_fingerprint": None,
+                        "reason": "source_not_retrievable",
+                    }
+                )
+                continue
+            retrievable_doc_ids.append(norm_doc_id)
+        return {
+            "mode": "exclude_deleted_lifecycle",
+            "input_doc_ids": validated_input_doc_ids,
+            "retrievable_doc_ids": retrievable_doc_ids,
+            "excluded_doc_count": len(excluded_docs),
+            "excluded_docs": excluded_docs,
+            "excluded_doc_ids": [str(item["doc_id"]) for item in excluded_docs],
         }
 
     def _filter_candidate_doc_ids_by_date_range(
@@ -3483,14 +2673,102 @@ class RetrievalService:
     ) -> tuple[str, ...]:
         if not candidate_doc_ids:
             return ()
-        filtered: list[str] = []
-        for doc_id in candidate_doc_ids:
-            if self._doc_matches_date_range(doc_id, date_range):
-                filtered.append(doc_id)
-        return tuple(filtered)
+        canonical_doc_ids = self._canonical_candidate_doc_ids(candidate_doc_ids)
+        # One metadata read serves the whole pass.  Reading it again for each
+        # candidate decrypts and parses the complete file once per document,
+        # and a project-wide search passes every document through here.
+        meta = self._retrieval_doc_meta()
+        return tuple(
+            doc_id
+            for doc_id in canonical_doc_ids
+            if self._doc_meta_matches_date_range(meta.get(doc_id), date_range)
+        )
+
+    def _filter_candidate_doc_ids_by_doc_types(
+        self,
+        candidate_doc_ids: tuple[str, ...],
+        doc_types: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Keep the candidates whose indexed type the query's type filter allows."""
+
+        allowed_doc_types = set(_canonicalize_doc_types(doc_types))
+        if not allowed_doc_types or not candidate_doc_ids:
+            return candidate_doc_ids
+        canonical_doc_ids = self._canonical_candidate_doc_ids(candidate_doc_ids)
+        meta = self._retrieval_doc_meta()
+        return tuple(
+            doc_id
+            for doc_id in canonical_doc_ids
+            if str(meta.get(doc_id, {}).get("doc_type", "")).casefold() in allowed_doc_types
+        )
+
+    def _filter_retrievable_doc_ids(self, candidate_doc_ids: tuple[str, ...]) -> tuple[str, ...]:
+        if not candidate_doc_ids:
+            return ()
+        canonical_doc_ids = self._canonical_candidate_doc_ids(candidate_doc_ids)
+        # See _filter_candidate_doc_ids_by_date_range: one read for the pass.
+        # Merged hits are checked again against a fresh read (_merge_hits).
+        meta = self._retrieval_doc_meta()
+        return tuple(
+            doc_id
+            for doc_id in canonical_doc_ids
+            if self._doc_meta_is_retrievable(meta.get(doc_id))
+        )
+
+    def _excluded_retrieval_doc_ids(self) -> tuple[str, ...]:
+        meta = self._retrieval_doc_meta()
+        return tuple(
+            sorted(
+                doc_id
+                for doc_id, doc_meta in meta.items()
+                if self._doc_lifecycle_status(doc_meta) in _RETRIEVAL_EXCLUDED_DOC_LIFECYCLE_STATUSES
+            )
+        )
+
+    def _doc_is_retrievable(self, doc_id: str) -> bool:
+        return self._doc_meta_is_retrievable(self._verified_doc_meta().get(doc_id))
 
     @staticmethod
-    def _effective_candidate_doc_count(scope: str, candidate_doc_ids: tuple[str, ...]) -> int:
+    def _doc_meta_is_retrievable(doc_meta: dict[str, object] | None) -> bool:
+        if doc_meta is None:
+            return False
+        return (
+            RetrievalService._doc_lifecycle_status(doc_meta)
+            not in _RETRIEVAL_EXCLUDED_DOC_LIFECYCLE_STATUSES
+        )
+
+    def _hit_matches_current_version(self, hit: RetrievalHit, metadata: Mapping[str, object]) -> bool:
+        return not self._require_keyword_binding or (
+            hit.provenance.get("doc_version") == metadata.get("doc_version")
+            and ("source_binding" in metadata or (
+                hit.source_strategy == "vector" and metadata.get("_canonical_source_only") is True
+            ))
+        )
+
+    @staticmethod
+    def _doc_lifecycle_status(doc_meta: dict[str, object]) -> str:
+        if "lifecycle_status" not in doc_meta:
+            return _DEFAULT_DOC_LIFECYCLE_STATUS
+        status = doc_meta["lifecycle_status"]
+        if status is None:
+            return _DEFAULT_DOC_LIFECYCLE_STATUS
+        try:
+            return _normalize_lifecycle_status(status)
+        except (ValueError, TypeError):
+            # The status is consulted for every candidate and every hit, so one
+            # bad entry would otherwise log on each lookup; the stored value is
+            # metadata and stays out of the log.
+            if not _INVALID_LIFECYCLE_STATUS_LOGGED.is_set():
+                _INVALID_LIFECYCLE_STATUS_LOGGED.set()
+                logger.warning(
+                    "Unsupported document lifecycle status of type %s in metadata; "
+                    "treating as 'logically_deleted' for safety (later occurrences are not logged)",
+                    type(status).__name__,
+                )
+            return "logically_deleted"
+
+    @staticmethod
+    def _effective_candidate_doc_count(candidate_doc_ids: tuple[str, ...]) -> int:
         return len(candidate_doc_ids)
 
     @staticmethod
@@ -3503,18 +2781,21 @@ class RetrievalService:
             return scope.split(":", 1)[1].strip()
         return None
 
-    def _doc_matches_date_range(self, doc_id: str, date_range: tuple[str, str]) -> bool:
-        meta = self._load_doc_meta().get(doc_id)
-        if meta is None:
+    @staticmethod
+    def _doc_meta_matches_date_range(
+        doc_meta: dict[str, object] | None,
+        date_range: tuple[str, str],
+    ) -> bool:
+        if doc_meta is None:
             return False
-        updated_at = meta.get("updated_at")
+        updated_at = doc_meta.get("updated_at")
         if not isinstance(updated_at, str) or not updated_at:
             return False
-        updated_date = self._parse_date_value(updated_at)
+        updated_date = RetrievalService._parse_date_value(updated_at)
         if updated_date is None:
             return False
-        start_date = self._parse_date_value(date_range[0])
-        end_date = self._parse_date_value(date_range[1])
+        start_date = RetrievalService._parse_date_value(date_range[0])
+        end_date = RetrievalService._parse_date_value(date_range[1])
         if start_date is None or end_date is None:
             return False
         return start_date <= updated_date <= end_date
@@ -3522,26 +2803,13 @@ class RetrievalService:
     @staticmethod
     def _parse_date_value(value: str) -> date | None:
         try:
-            return datetime.fromisoformat(value).date()
+            return _parse_date_constraint_value(value, field_name="date")
         except ValueError:
-            try:
-                return date.fromisoformat(value)
-            except ValueError:
-                return None
+            return None
 
-    def _is_long_structured_doc(self, doc_id: str) -> bool:
-        meta = self._load_doc_meta().get(doc_id)
-        if meta is None:
-            return False
-        doc_type = str(meta.get("doc_type", ""))
-        size_bytes = int(meta.get("size_bytes", 0))
-        if doc_type in {"pdf", "transcript"}:
-            return True
-        if doc_type == "text" and size_bytes >= 4000:
-            return True
-        return False
-
-    def _upsert_fts_entries(self, *, doc_id: str, doc_type: str, title_hint: str | None, text: str) -> None:
+    def _upsert_fts_entries(
+        self, *, doc_id: str, doc_type: str, title_hint: str | None, text: str, source_binding: str | None,
+    ) -> None:
         with self._connect_fts_db() as conn:
             conn.execute("DELETE FROM fts_entries WHERE doc_id = ?", (doc_id,))
             for start, end, segment in self._iter_fts_segments(text):
@@ -3550,8 +2818,8 @@ class RetrievalService:
                 conn.execute(
                     """
                     INSERT INTO fts_entries(
-                      doc_id, excerpt_id, doc_type, title_hint, char_start, char_end, text
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                      doc_id, excerpt_id, doc_type, title_hint, char_start, char_end, text, source_binding
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc_id,
@@ -3561,6 +2829,7 @@ class RetrievalService:
                         start,
                         end,
                         segment,
+                        source_binding,
                     ),
                 )
 
@@ -3611,35 +2880,52 @@ class RetrievalService:
         return f"fts_{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:24]}"
 
     def _find_fts_excerpt(self, excerpt_id: str) -> dict[str, object] | None:
+        """Return the indexed excerpt as an unnormalized lookup payload, or None.
+
+        The lookup normalizes it once, after it has checked that the
+        document may be answered for.
+        """
         row = self._fetch_fts_row(excerpt_id)
         if row is not None:
+            doc_id = str(row["doc_id"])
             text = str(row["text"])
             text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            doc_id = str(row["doc_id"])
-            title_hint = self._safe_lookup_title_hint(str(row["title_hint"] or ""))
-            return self._normalize_excerpt_payload(
-                {
-                    "excerpt_id": excerpt_id,
-                    "doc_id": doc_id,
-                    "doc_type": str(row["doc_type"]),
-                    "title_hint": title_hint,
-                    "source_hash": self._doc_source_hash(doc_id),
-                    "source_strategy": "fts",
-                    "span": {"char_range": {"start": int(row["char_start"]), "end": int(row["char_end"])}},
-                    "text": text,
-                    "text_hash": text_hash,
-                    "provenance": self._build_fts_provenance(
-                        doc_id=doc_id,
-                        excerpt_id=excerpt_id,
-                        char_start=int(row["char_start"]),
-                        char_end=int(row["char_end"]),
-                        text=text,
-                        title_hint=title_hint,
-                    ),
-                },
-                source_strategy="fts",
-                lookup_resolution="fts",
-            )
+            # A lookup has no confidentiality profile, so it always names the
+            # document by the pseudonym a confidential search gives it.
+            title_hint = self._title_hint(str(row["title_hint"] or ""), "confidential")
+            doc_type = str(row["doc_type"])
+            char_start = int(row["char_start"])
+            char_end = int(row["char_end"])
+            # The source hash and the provenance share one metadata read.  The
+            # lookup decides whether it may answer on a fresh read of its own.
+            with self._retrieval_doc_meta_view():
+                source_hash = self._doc_source_hash(doc_id, doc_meta=self._retrieval_doc_meta().get(doc_id, {}))
+                prov = self._build_fts_provenance(
+                    doc_id=doc_id,
+                    excerpt_id=excerpt_id,
+                    char_start=char_start,
+                    char_end=char_end,
+                    text=text,
+                    title_hint=title_hint,
+                )
+            prov_span = prov.get("span")
+            return {
+                "source_binding": row["source_binding"] if self._require_keyword_binding else None,
+                "excerpt_id": excerpt_id,
+                "doc_id": doc_id,
+                "doc_type": doc_type,
+                "title_hint": title_hint,
+                "source_hash": source_hash,
+                "source_strategy": "fts",
+                "span": (
+                    dict(prov_span)
+                    if isinstance(prov_span, Mapping)
+                    else {"char_range": {"start": char_start, "end": char_end}}
+                ),
+                "text": text,
+                "text_hash": text_hash,
+                "provenance": prov,
+            }
         return None
 
     def _build_fts_provenance(
@@ -3660,729 +2946,90 @@ class RetrievalService:
         fts_match_query_fingerprint: str | None = None,
         candidate_doc_count: int | None = None,
         title_hint: str | None = None,
+        confidentiality_profile: str | None = None,
     ) -> dict[str, object]:
-        meta = self._load_doc_meta().get(doc_id, {})
+        meta = self._retrieval_doc_meta().get(doc_id, {})
         text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         source_hash = self._doc_source_hash(doc_id, doc_meta=meta)
         doc_type = str(meta.get("doc_type", ""))
+        lifecycle_status = self._doc_lifecycle_status(meta)
         normalized_title_hint = title_hint.strip() if isinstance(title_hint, str) else None
         if normalized_title_hint == "":
             normalized_title_hint = None
-        doc_identity_fingerprint = self._build_doc_identity_fingerprint(
+        doc_identity_fingerprint = _fp.build_doc_identity_fingerprint(
             doc_id=doc_id,
             source_hash=source_hash,
             doc_type=doc_type,
         )
-        provenance = {
-            "doc_id": doc_id,
-            "source_hash": source_hash,
-            "doc_type": doc_type,
-            "source_type": doc_type,
-            "excerpt_id": excerpt_id,
-            "snippet": text,
-            "snippet_text_hash": text_hash,
-            "span": {"char_range": {"start": char_start, "end": char_end}},
-            "hash": text_hash,
-            "excerpt_text_hash": text_hash,
-            "excerpt_text_length": len(text),
-            "matched_terms": list(matched_terms),
-            "match_count": len(matched_terms),
-            "rank": rank,
-            "fts_rank": fts_rank,
-            "source_strategy": "fts",
-            "retrieval_source_strategy": "fts",
-            "retrieval_backend": self._retrieval_policy.retrieval_backend,
-            "retrieval_mode": self._retrieval_policy.retrieval_mode,
-            "retrieval_policy": self._retrieval_policy.as_snapshot(),
-            "doc_identity_fingerprint": doc_identity_fingerprint,
-        }
-        if normalized_title_hint is not None:
-            provenance["title_hint"] = normalized_title_hint
-        provenance["excerpt_lookup_fingerprint"] = self._build_excerpt_lookup_fingerprint(
+        refs, source_ref_scope = _excerpt_structure_refs(
+            meta,
             excerpt_id=excerpt_id,
+            char_start=char_start,
+            char_end=char_end,
+        )
+        # The promotion check and the excerpt lookup recompute both excerpt
+        # fingerprints over the char_range-only span; computing them here over
+        # the span with section, page or reading-order keys withheld every
+        # excerpt of a structured document as stale_excerpt_fingerprint.
+        fingerprint_span: dict[str, object] = {"char_range": {"start": char_start, "end": char_end}}
+        provenance = KeywordHitProvenance(
             doc_id=doc_id,
             source_hash=source_hash,
-            span=cast(dict[str, object], provenance["span"]),
+            doc_type=doc_type,
+            lifecycle_status=lifecycle_status,
+            excerpt_id=excerpt_id,
+            text=text,
             text_hash=text_hash,
-            source_strategy="fts",
+            span=_excerpt_structure_span(refs, char_start=char_start, char_end=char_end),
+            matched_terms=tuple(matched_terms),
+            rank=rank,
+            fts_rank=fts_rank,
             retrieval_backend=self._retrieval_policy.retrieval_backend,
             retrieval_mode=self._retrieval_policy.retrieval_mode,
-            lookup_resolution="fts",
-        )
-        if query_scope is not None:
-            provenance["query_scope"] = query_scope
-        if query_intent is not None:
-            provenance["query_intent"] = query_intent
-        if query_date_range is not None:
-            provenance["query_date_range"] = list(query_date_range)
-        if query_fingerprint is not None:
-            provenance["query_fingerprint"] = query_fingerprint
-        if fts_match_query_fingerprint is not None:
-            provenance["fts_match_query_fingerprint"] = fts_match_query_fingerprint
-        if candidate_doc_count is not None:
-            provenance["candidate_doc_count"] = candidate_doc_count
-        provenance["excerpt_fingerprint"] = self._build_excerpt_fingerprint(
-            doc_id=doc_id,
-            excerpt_id=excerpt_id,
-            span=cast(dict[str, object], provenance["span"]),
-            text_hash=text_hash,
-            source_hash=source_hash,
-        )
+            retrieval_policy=self._retrieval_policy.as_snapshot(),
+            doc_identity_fingerprint=doc_identity_fingerprint,
+            excerpt_lookup_fingerprint=_fp.build_excerpt_lookup_fingerprint(
+                excerpt_id=excerpt_id,
+                doc_id=doc_id,
+                source_hash=source_hash,
+                span=fingerprint_span,
+                text_hash=text_hash,
+                source_strategy=KeywordHitProvenance.source_strategy,
+                retrieval_backend=self._retrieval_policy.retrieval_backend,
+                retrieval_mode=self._retrieval_policy.retrieval_mode,
+                lookup_resolution="fts",
+            ),
+            excerpt_fingerprint=_fp.build_excerpt_fingerprint(
+                doc_id=doc_id,
+                excerpt_id=excerpt_id,
+                span=fingerprint_span,
+                text_hash=text_hash,
+                source_hash=source_hash,
+            ),
+            confidentiality_profile=(
+                confidentiality_profile
+                if confidentiality_profile in _SUPPORTED_CONFIDENTIALITY_PROFILES
+                else None
+            ),
+            lifecycle_transitions={
+                lifecycle_key: lifecycle_value
+                for lifecycle_key in _LIFECYCLE_TRANSITION_KEYS
+                if isinstance(lifecycle_value := meta.get(lifecycle_key), str)
+            },
+            structure_refs=refs,
+            source_ref_scope=source_ref_scope,
+            title_hint=normalized_title_hint,
+            query_scope=query_scope,
+            query_intent=query_intent,
+            query_date_range=query_date_range,
+            query_fingerprint=query_fingerprint,
+            fts_match_query_fingerprint=fts_match_query_fingerprint,
+            candidate_doc_count=candidate_doc_count,
+        ).to_dict()
+        if self._require_keyword_binding and isinstance(meta.get("doc_version"), str):
+            provenance["doc_version"] = meta["doc_version"]
         return provenance
 
-    def _normalize_excerpt_payload(
-        self,
-        excerpt: dict[str, object],
-        *,
-        source_strategy: Literal["fts"],
-        lookup_resolution: str,
-    ) -> dict[str, object]:
-        if source_strategy != "fts":
-            raise ValueError("excerpt lookup payloads must use the canonical FTS strategy")
-        has_explicit_provenance = isinstance(excerpt.get("provenance"), dict)
-        provenance = excerpt.get("provenance", {})
-        if not isinstance(provenance, dict):
-            provenance = {}
-        normalized = dict(excerpt)
-        normalized["source_strategy"] = source_strategy
-        normalized["retrieval_source_strategy"] = source_strategy
-        normalized["lookup_resolution"] = lookup_resolution
-        excerpt_id_value = _optional_text(normalized.get("excerpt_id") or provenance.get("excerpt_id"))
-        if excerpt_id_value is not None:
-            normalized["excerpt_id"] = excerpt_id_value
-            basket_item_id = _basket_item_id_for_excerpt(
-                source_strategy=source_strategy,
-                excerpt_id=excerpt_id_value,
-            )
-            if basket_item_id is not None:
-                normalized["basket_item_id"] = basket_item_id
-        text_hash = provenance.get("hash") or provenance.get("excerpt_text_hash") or normalized.get("text_hash")
-        if not isinstance(text_hash, str) or not text_hash:
-            text_value = normalized.get("text")
-            if isinstance(text_value, str) and text_value:
-                text_hash = hashlib.sha256(text_value.encode("utf-8")).hexdigest()
-        normalized["text_hash"] = text_hash
-        normalized["excerpt_text_hash"] = text_hash
-        doc_id_value = normalized.get("doc_id")
-        if (not isinstance(doc_id_value, str) or not doc_id_value) and isinstance(provenance.get("doc_id"), str):
-            doc_id_value = str(provenance["doc_id"])
-            normalized["doc_id"] = doc_id_value
-        elif isinstance(doc_id_value, str) and doc_id_value:
-            doc_id_value = str(doc_id_value)
-        else:
-            doc_id_value = None
-
-        doc_meta = self._load_doc_meta().get(doc_id_value, {}) if doc_id_value is not None else {}
-
-        raw_source_hash = normalized.get("source_hash")
-        provenance_source_hash = provenance.get("source_hash")
-        has_explicit_source_hash = isinstance(raw_source_hash, str) and bool(raw_source_hash)
-        has_explicit_provenance_source_hash = isinstance(provenance_source_hash, str) and bool(
-            provenance_source_hash
-        )
-        source_hash = raw_source_hash
-        authoritative_source_hash = self._doc_source_hash(doc_id_value, doc_meta=doc_meta) if doc_id_value is not None else ""
-        if (
-            isinstance(source_hash, str)
-            and source_hash
-            and authoritative_source_hash
-            and source_hash != authoritative_source_hash
-        ):
-            raise ValueError("stale FTS source_hash for excerpt lookup")
-        if (
-            isinstance(provenance_source_hash, str)
-            and provenance_source_hash
-            and authoritative_source_hash
-            and provenance_source_hash != authoritative_source_hash
-        ):
-            raise ValueError("stale FTS source_hash for excerpt lookup")
-        if isinstance(authoritative_source_hash, str) and authoritative_source_hash:
-            source_hash = authoritative_source_hash
-        elif not isinstance(source_hash, str) or not source_hash:
-            if isinstance(provenance_source_hash, str) and provenance_source_hash:
-                source_hash = provenance_source_hash
-        if isinstance(source_hash, str) and source_hash:
-            normalized["source_hash"] = source_hash
-        else:
-            source_hash = None
-
-        meta_doc_type = doc_meta.get("doc_type")
-        doc_type = normalized.get("doc_type")
-        if isinstance(meta_doc_type, str) and meta_doc_type:
-            doc_type = meta_doc_type
-        elif not isinstance(doc_type, str) or not doc_type:
-            provenance_doc_type = provenance.get("doc_type")
-            if isinstance(provenance_doc_type, str) and provenance_doc_type:
-                doc_type = provenance_doc_type
-        if isinstance(doc_type, str) and doc_type:
-            normalized["doc_type"] = doc_type
-        else:
-            doc_type = None
-        title_hint = normalized.get("title_hint")
-        if isinstance(title_hint, str):
-            title_hint = title_hint.strip() or None
-        else:
-            title_hint = None
-        if title_hint is None:
-            provenance_title_hint = provenance.get("title_hint")
-            if isinstance(provenance_title_hint, str):
-                title_hint = provenance_title_hint.strip() or None
-        if title_hint is None:
-            meta_title_hint = doc_meta.get("title_hint")
-            if isinstance(meta_title_hint, str):
-                title_hint = meta_title_hint.strip() or None
-        if title_hint is not None:
-            normalized["title_hint"] = title_hint
-
-        doc_identity_fingerprint = normalized.get("doc_identity_fingerprint")
-        if not isinstance(doc_identity_fingerprint, str) or not doc_identity_fingerprint:
-            provenance_doc_identity_fingerprint = provenance.get("doc_identity_fingerprint")
-            if isinstance(provenance_doc_identity_fingerprint, str) and provenance_doc_identity_fingerprint:
-                doc_identity_fingerprint = provenance_doc_identity_fingerprint
-        expected_doc_identity_fingerprint = None
-        if (
-            doc_id_value is not None
-            and isinstance(source_hash, str)
-            and source_hash
-            and isinstance(doc_type, str)
-            and doc_type
-        ):
-            expected_doc_identity_fingerprint = self._build_doc_identity_fingerprint(
-                doc_id=doc_id_value,
-                source_hash=source_hash,
-                doc_type=doc_type,
-            )
-        if (
-            isinstance(doc_identity_fingerprint, str)
-            and doc_identity_fingerprint
-            and expected_doc_identity_fingerprint is not None
-            and doc_identity_fingerprint != expected_doc_identity_fingerprint
-        ):
-            raise ValueError("stale FTS doc_identity_fingerprint for excerpt lookup")
-        if (
-            (not isinstance(doc_identity_fingerprint, str) or not doc_identity_fingerprint)
-            and expected_doc_identity_fingerprint is not None
-        ):
-            doc_identity_fingerprint = expected_doc_identity_fingerprint
-        if isinstance(doc_identity_fingerprint, str) and doc_identity_fingerprint:
-            normalized["doc_identity_fingerprint"] = doc_identity_fingerprint
-
-        doc_fingerprint = _first_optional_text(
-            normalized.get("doc_fingerprint"),
-            provenance.get("doc_fingerprint"),
-            doc_meta.get("doc_fingerprint"),
-        )
-        expected_doc_fingerprint = None
-        if (
-            doc_id_value is not None
-            and isinstance(source_hash, str)
-            and source_hash
-            and isinstance(doc_type, str)
-            and doc_type
-        ):
-            expected_doc_fingerprint = RetrievalService._build_lookup_doc_fingerprint(
-                doc_id=doc_id_value,
-                source_hash=source_hash,
-                doc_type=doc_type,
-            )
-        if doc_fingerprint is not None and expected_doc_fingerprint is not None:
-            if doc_fingerprint != expected_doc_fingerprint:
-                doc_fingerprint = None
-                normalized.pop("doc_fingerprint", None)
-        elif doc_fingerprint is None and expected_doc_fingerprint is not None:
-            doc_fingerprint = expected_doc_fingerprint
-        if doc_fingerprint is not None:
-            normalized["doc_fingerprint"] = doc_fingerprint
-
-        source_type = _first_optional_text(normalized.get("source_type"), provenance.get("source_type"))
-        if source_type is None and not has_explicit_provenance and isinstance(doc_type, str) and doc_type:
-            source_type = doc_type
-        if source_type is not None:
-            normalized["source_type"] = source_type
-        else:
-            normalized.pop("source_type", None)
-
-        canonical_span = RetrievalService._canonicalize_span(normalized.get("span"))
-        if canonical_span is None and isinstance(normalized.get("span"), dict):
-            canonical_span = dict(normalized["span"])
-        if canonical_span is None and isinstance(provenance.get("span"), dict):
-            canonical_span = RetrievalService._canonicalize_span(provenance["span"])
-            if canonical_span is None:
-                canonical_span = dict(provenance["span"])
-        if canonical_span is not None:
-            normalized["span"] = canonical_span
-        retrieval_policy = self._retrieval_policy.as_snapshot()
-        retrieval_backend = cast(str, retrieval_policy["retrieval_backend"])
-        retrieval_mode = cast(str, retrieval_policy["retrieval_mode"])
-        normalized["retrieval_backend"] = retrieval_backend
-        normalized["retrieval_mode"] = retrieval_mode
-        normalized["retrieval_policy"] = copy.deepcopy(retrieval_policy)
-        normalized["canonical_demo_path_steps"] = list(RETRIEVAL_DEMO_PATH_STEPS)
-        text_value = normalized.get("text")
-        excerpt_text_value = normalized.get("excerpt_text")
-        if not isinstance(excerpt_text_value, str) and isinstance(text_value, str):
-            normalized["excerpt_text"] = text_value
-        elif not isinstance(text_value, str) and isinstance(excerpt_text_value, str):
-            normalized["text"] = excerpt_text_value
-        snippet = _first_optional_text(normalized.get("snippet"), provenance.get("snippet"), normalized.get("excerpt_text"))
-        if snippet is not None:
-            normalized["snippet"] = snippet
-            normalized["snippet_text_hash"] = hashlib.sha256(snippet.encode("utf-8")).hexdigest()
-        excerpt_fingerprint = normalized.get("excerpt_fingerprint")
-        if not isinstance(excerpt_fingerprint, str) or not excerpt_fingerprint:
-            provenance_excerpt_fingerprint = provenance.get("excerpt_fingerprint")
-            if isinstance(provenance_excerpt_fingerprint, str) and provenance_excerpt_fingerprint:
-                excerpt_fingerprint = provenance_excerpt_fingerprint
-        if not isinstance(excerpt_fingerprint, str) or not excerpt_fingerprint:
-            excerpt_fingerprint = RetrievalService._build_excerpt_fingerprint(
-                doc_id=str(normalized.get("doc_id") or provenance.get("doc_id") or ""),
-                excerpt_id=str(normalized.get("excerpt_id") or provenance.get("excerpt_id") or ""),
-                span=canonical_span,
-                text_hash=str(text_hash or ""),
-                source_hash=str(normalized.get("source_hash") or provenance.get("source_hash") or ""),
-            )
-        normalized["excerpt_fingerprint"] = excerpt_fingerprint
-        excerpt_lookup_fingerprint = self._build_excerpt_lookup_fingerprint(
-            excerpt_id=normalized.get("excerpt_id"),
-            doc_id=doc_id_value,
-            source_hash=source_hash,
-            span=canonical_span,
-            text_hash=text_hash,
-            source_strategy=source_strategy,
-            retrieval_backend=retrieval_backend,
-            retrieval_mode=retrieval_mode,
-            lookup_resolution=lookup_resolution,
-        )
-        normalized["excerpt_lookup_fingerprint"] = excerpt_lookup_fingerprint
-        basket_promotion_item = self._excerpt_lookup_basket_promotion_item(
-            normalized,
-            doc_id=doc_id_value,
-            doc_type=doc_type,
-            title_hint=title_hint,
-            source_hash=source_hash,
-            doc_fingerprint=doc_fingerprint,
-            span=canonical_span,
-            text_hash=text_hash,
-            source_strategy=source_strategy,
-            retrieval_backend=retrieval_backend,
-            retrieval_mode=retrieval_mode,
-            retrieval_policy=retrieval_policy,
-            lookup_resolution=lookup_resolution,
-            excerpt_lookup_fingerprint=excerpt_lookup_fingerprint,
-        )
-        if basket_promotion_item is not None:
-            retrieval_basket_promotion_bundle = self._excerpt_lookup_basket_promotion_bundle(
-                basket_promotion_item
-            )
-            normalized["basket_promotion_item"] = basket_promotion_item
-            normalized["basket_promotion_source"] = basket_promotion_item["basket_promotion_source"]
-            normalized["basket_item_id"] = basket_promotion_item["basket_item_id"]
-            normalized["basket_item_fingerprint"] = basket_promotion_item["basket_item_fingerprint"]
-            normalized["promotion_item_fingerprint"] = basket_promotion_item["promotion_item_fingerprint"]
-            normalized["doc_source_record"] = copy.deepcopy(basket_promotion_item["doc_source_record"])
-            normalized["doc_source_record_fingerprint"] = basket_promotion_item[
-                "doc_source_record_fingerprint"
-            ]
-            normalized["basket_promotion_items"] = [copy.deepcopy(basket_promotion_item)]
-            normalized["basket_promotion_count"] = 1
-            normalized["basket_promotion_ready"] = True
-            normalized["basket_item_ids"] = [basket_promotion_item["basket_item_id"]]
-            normalized["basket_item_fingerprints"] = [basket_promotion_item["basket_item_fingerprint"]]
-            normalized["retrieval_basket_promotion_bundle"] = retrieval_basket_promotion_bundle
-            normalized["basket_item_add_kwargs"] = copy.deepcopy(
-                retrieval_basket_promotion_bundle["basket_item_add_kwargs"]
-            )
-        else:
-            for key in (
-                "basket_promotion_item",
-                "basket_promotion_items",
-                "basket_promotion_source",
-                "basket_item_id",
-                "basket_item_ids",
-                "basket_item_fingerprint",
-                "basket_item_fingerprints",
-                "promotion_item_fingerprint",
-                "doc_source_record",
-                "doc_source_record_fingerprint",
-                "retrieval_basket_promotion_bundle",
-                "basket_item_add_kwargs",
-            ):
-                normalized.pop(key, None)
-            normalized["basket_promotion_count"] = 0
-            normalized["basket_promotion_ready"] = False
-        normalized_provenance = {
-            **provenance,
-            "source_strategy": source_strategy,
-        }
-        excerpt_id_value = normalized.get("excerpt_id")
-        if isinstance(excerpt_id_value, str) and excerpt_id_value:
-            normalized_provenance["excerpt_id"] = excerpt_id_value
-        if doc_id_value is not None:
-            normalized_provenance["doc_id"] = doc_id_value
-        if isinstance(source_hash, str) and source_hash:
-            normalized_provenance["source_hash"] = source_hash
-        if isinstance(doc_type, str) and doc_type:
-            normalized_provenance["doc_type"] = doc_type
-        if source_type is not None:
-            normalized_provenance["source_type"] = source_type
-        if title_hint is not None:
-            normalized_provenance["title_hint"] = title_hint
-        if snippet is not None:
-            normalized_provenance["snippet"] = snippet
-            normalized_provenance["snippet_text_hash"] = normalized["snippet_text_hash"]
-        if canonical_span is not None:
-            normalized_provenance["span"] = canonical_span
-        normalized_provenance["text_hash"] = text_hash
-        if isinstance(text_hash, str) and text_hash:
-            normalized_provenance["hash"] = text_hash
-            normalized_provenance["excerpt_text_hash"] = text_hash
-        normalized_provenance["excerpt_fingerprint"] = excerpt_fingerprint
-        if isinstance(doc_identity_fingerprint, str) and doc_identity_fingerprint:
-            normalized_provenance["doc_identity_fingerprint"] = doc_identity_fingerprint
-        if isinstance(doc_fingerprint, str) and doc_fingerprint:
-            normalized_provenance["doc_fingerprint"] = doc_fingerprint
-        normalized_provenance["retrieval_backend"] = retrieval_backend
-        normalized_provenance["retrieval_mode"] = retrieval_mode
-        normalized_provenance["retrieval_policy"] = copy.deepcopy(retrieval_policy)
-        normalized_provenance["retrieval_source_strategy"] = source_strategy
-        normalized_provenance["lookup_resolution"] = lookup_resolution
-        normalized_provenance["excerpt_lookup_fingerprint"] = excerpt_lookup_fingerprint
-        normalized_provenance["canonical_demo_path_steps"] = list(RETRIEVAL_DEMO_PATH_STEPS)
-        if isinstance(normalized.get("basket_promotion_source"), str):
-            normalized_provenance["basket_promotion_source"] = normalized["basket_promotion_source"]
-        if isinstance(normalized.get("basket_promotion_count"), int):
-            normalized_provenance["basket_promotion_count"] = normalized["basket_promotion_count"]
-        if isinstance(normalized.get("basket_promotion_ready"), bool):
-            normalized_provenance["basket_promotion_ready"] = normalized["basket_promotion_ready"]
-        if isinstance(normalized.get("basket_item_fingerprint"), str):
-            normalized_provenance["basket_item_fingerprint"] = normalized["basket_item_fingerprint"]
-        if isinstance(normalized.get("promotion_item_fingerprint"), str):
-            normalized_provenance["promotion_item_fingerprint"] = normalized["promotion_item_fingerprint"]
-        if isinstance(normalized.get("doc_source_record"), dict):
-            normalized_provenance["doc_source_record"] = copy.deepcopy(normalized["doc_source_record"])
-        if isinstance(normalized.get("doc_source_record_fingerprint"), str):
-            normalized_provenance["doc_source_record_fingerprint"] = normalized[
-                "doc_source_record_fingerprint"
-            ]
-        if isinstance(normalized.get("basket_item_id"), str):
-            normalized_provenance["basket_item_id"] = normalized["basket_item_id"]
-        if isinstance(normalized.get("basket_item_ids"), list):
-            normalized_provenance["basket_item_ids"] = copy.deepcopy(normalized["basket_item_ids"])
-        if isinstance(normalized.get("basket_item_fingerprints"), list):
-            normalized_provenance["basket_item_fingerprints"] = copy.deepcopy(normalized["basket_item_fingerprints"])
-        if isinstance(normalized.get("basket_promotion_item"), dict):
-            normalized_provenance["basket_promotion_item"] = copy.deepcopy(
-                normalized["basket_promotion_item"]
-            )
-        if isinstance(normalized.get("basket_promotion_items"), list):
-            normalized_provenance["basket_promotion_items"] = copy.deepcopy(
-                normalized["basket_promotion_items"]
-            )
-        if isinstance(normalized.get("retrieval_basket_promotion_bundle"), dict):
-            normalized_provenance["retrieval_basket_promotion_bundle"] = copy.deepcopy(
-                normalized["retrieval_basket_promotion_bundle"]
-            )
-        normalized["provenance"] = normalized_provenance
-        return normalized
-
-    @staticmethod
-    def _excerpt_lookup_basket_promotion_bundle(item: dict[str, object]) -> dict[str, object]:
-        """Return the single-excerpt lookup bundle consumed by context-basket gather flows."""
-
-        promotion_item = copy.deepcopy(item)
-        basket_item_add_kwargs = [_basket_item_add_kwargs_from_promotion_item(promotion_item)]
-        promotion_bundle_fingerprint = RetrievalService._stable_fingerprint(
-            {
-                "promotion_target": "context_basket",
-                "basket_promotion_source": item.get("basket_promotion_source"),
-                "excerpt_lookup_fingerprint": item.get("excerpt_lookup_fingerprint"),
-                "promotion_item_fingerprints": [item.get("promotion_item_fingerprint")],
-                "basket_promotion_item_fingerprints": [item.get("promotion_item_fingerprint")],
-            }
-        )
-        return {
-            "promotion_target": "context_basket",
-            "basket_promotion_source": item.get("basket_promotion_source"),
-            "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-            "retrieval_backend": item.get("retrieval_backend"),
-            "retrieval_mode": item.get("retrieval_mode"),
-            "retrieval_policy": copy.deepcopy(item.get("retrieval_policy")),
-            "lookup_resolution": item.get("lookup_resolution"),
-            "excerpt_lookup_fingerprint": item.get("excerpt_lookup_fingerprint"),
-            "promotion_item_count": 1,
-            "promotion_items": [promotion_item],
-            "basket_promotion_items": [copy.deepcopy(item)],
-            "basket_promotion_count": 1,
-            "basket_promotion_ready": True,
-            "basket_item_ids": [item["basket_item_id"]],
-            "basket_item_fingerprints": [item["basket_item_fingerprint"]],
-            "basket_item_add_kwargs": basket_item_add_kwargs,
-            "promotion_bundle_fingerprint": promotion_bundle_fingerprint,
-        }
-
-    def _excerpt_lookup_basket_promotion_item(
-        self,
-        excerpt: dict[str, object],
-        *,
-        doc_id: str | None,
-        doc_type: str | None,
-        title_hint: str | None,
-        source_hash: str | None,
-        doc_fingerprint: str | None,
-        span: dict[str, object] | None,
-        text_hash: object,
-        source_strategy: Literal["fts"],
-        retrieval_backend: str,
-        retrieval_mode: str,
-        retrieval_policy: dict[str, object],
-        lookup_resolution: str,
-        excerpt_lookup_fingerprint: str,
-    ) -> dict[str, object] | None:
-        excerpt_id = excerpt.get("excerpt_id")
-        if not isinstance(excerpt_id, str) or not excerpt_id:
-            return None
-        source_type = _optional_text(excerpt.get("source_type"))
-        if (
-            doc_id is None
-            or doc_type is None
-            or source_type is None
-            or source_hash is None
-            or doc_fingerprint is None
-            or span is None
-            or not isinstance(text_hash, str)
-            or not text_hash
-            or retrieval_backend != "sqlite_fts"
-            or retrieval_mode != "fts_first"
-            or lookup_resolution != "fts"
-            or source_type != doc_type
-        ):
-            return None
-        excerpt_text = excerpt.get("excerpt_text")
-        snippet = _first_optional_text(excerpt.get("snippet"), excerpt_text)
-        snippet_text_hash = excerpt.get("snippet_text_hash")
-        if (
-            not isinstance(excerpt_text, str)
-            or not excerpt_text
-            or snippet != excerpt_text
-            or snippet_text_hash != text_hash
-        ):
-            return None
-        basket_item_id = _basket_item_id_for_excerpt(
-            source_strategy=source_strategy,
-            excerpt_id=excerpt_id,
-        )
-        if basket_item_id is None:
-            return None
-        expected_excerpt_fingerprint = RetrievalService._build_excerpt_fingerprint(
-            doc_id=doc_id,
-            excerpt_id=excerpt_id,
-            span=span,
-            text_hash=text_hash,
-            source_hash=source_hash,
-        )
-        if excerpt.get("excerpt_fingerprint") != expected_excerpt_fingerprint:
-            return None
-        lookup_query_fingerprint = RetrievalService._stable_fingerprint(
-            {
-                "excerpt_id": excerpt_id,
-                "source_strategy": source_strategy,
-                "retrieval_backend": retrieval_backend,
-                "retrieval_mode": retrieval_mode,
-                "lookup_resolution": lookup_resolution,
-                "excerpt_lookup_fingerprint": excerpt_lookup_fingerprint,
-            }
-        )
-        lookup_result_fingerprint = RetrievalService._stable_fingerprint(
-            {
-                "doc_id": doc_id,
-                "excerpt_id": excerpt_id,
-                "source_hash": source_hash,
-                "excerpt_fingerprint": excerpt.get("excerpt_fingerprint"),
-                "excerpt_lookup_fingerprint": excerpt_lookup_fingerprint,
-                "query_fingerprint": lookup_query_fingerprint,
-            }
-        )
-        item = {
-            "item_id": basket_item_id,
-            "basket_item_id": basket_item_id,
-            "item_type": "excerpt",
-            "doc_id": doc_id,
-            "doc_type": doc_type,
-            "source_type": source_type,
-            "title_hint": title_hint,
-            "source_hash": source_hash,
-            "doc_fingerprint": doc_fingerprint,
-            "doc_identity_fingerprint": excerpt.get("doc_identity_fingerprint"),
-            "excerpt_id": excerpt_id,
-            "excerpt_text": excerpt_text,
-            "snippet": snippet,
-            "snippet_text_hash": snippet_text_hash,
-            "excerpt_fingerprint": excerpt.get("excerpt_fingerprint"),
-            "excerpt_text_hash": text_hash,
-            "span": copy.deepcopy(span),
-            "source_strategy": source_strategy,
-            "retrieval_source_strategy": source_strategy,
-            "retrieval_backend": retrieval_backend,
-            "retrieval_mode": retrieval_mode,
-            "retrieval_policy": copy.deepcopy(retrieval_policy),
-            "lookup_resolution": lookup_resolution,
-            "basket_promotion_source": _FTS_EXCERPT_LOOKUP_BASKET_PROMOTION_SOURCE,
-            "result_fingerprint": lookup_result_fingerprint,
-            "query_fingerprint": lookup_query_fingerprint,
-            "fts_match_query_fingerprint": lookup_query_fingerprint,
-            "basket_item_ids": [basket_item_id],
-            "basket_promotion_count": 1,
-            "basket_promotion_ready": True,
-            "excerpt_lookup_fingerprint": excerpt_lookup_fingerprint,
-            "canonical_demo_path_steps": list(RETRIEVAL_DEMO_PATH_STEPS),
-        }
-        doc_source_record = RetrievalService._doc_source_record_from_excerpt_citation(item)
-        item["doc_source_record"] = doc_source_record
-        item["doc_source_record_fingerprint"] = doc_source_record["doc_source_record_fingerprint"]
-        item = self._with_basket_item_fingerprint(item)
-        item["basket_item_fingerprints"] = [item["basket_item_fingerprint"]]
-        item["promotion_item_fingerprint"] = RetrievalService._stable_fingerprint(
-            {
-                key: value
-                for key, value in item.items()
-                if key != "promotion_item_fingerprint"
-            }
-        )
-        return item
-
-    @staticmethod
-    def _build_doc_identity_fingerprint(
-        *,
-        doc_id: str,
-        source_hash: str,
-        doc_type: str,
-    ) -> str:
-        return RetrievalService._stable_fingerprint(
-            {
-                "doc_id": doc_id,
-                "source_hash": source_hash,
-                "doc_type": doc_type,
-            }
-        )
-
-    @staticmethod
-    def _build_lookup_doc_fingerprint(
-        *,
-        doc_id: str,
-        source_hash: str,
-        doc_type: str,
-    ) -> str:
-        return RetrievalService._stable_fingerprint(
-            {
-                "doc_id": doc_id,
-                "source_hash": source_hash,
-                "doc_type": doc_type,
-                "retrieval_backend": "sqlite_fts",
-                "retrieval_mode": "fts_first",
-            }
-        )
-
-    @staticmethod
-    def _canonicalize_span(span: object) -> dict[str, object] | None:
-        if not isinstance(span, dict):
-            return None
-        char_range = span.get("char_range")
-        if not isinstance(char_range, dict):
-            return None
-        if "start" not in char_range or "end" not in char_range:
-            return None
-        start = char_range["start"]
-        end = char_range["end"]
-        if (
-            not isinstance(start, int)
-            or isinstance(start, bool)
-            or not isinstance(end, int)
-            or isinstance(end, bool)
-            or start < 0
-            or end <= start
-        ):
-            return None
-        return {
-            "char_range": {
-                "start": start,
-                "end": end,
-            }
-        }
-
-    @staticmethod
-    def _build_excerpt_fingerprint(
-        *,
-        doc_id: str | None,
-        excerpt_id: str | None,
-        span: dict[str, object] | None,
-        text_hash: str | None,
-        source_hash: str | None = None,
-    ) -> str:
-        payload = {
-            "doc_id": doc_id,
-            "excerpt_id": excerpt_id,
-            "span": span,
-            "text_hash": text_hash,
-            "source_hash": source_hash,
-        }
-        return RetrievalService._stable_fingerprint(payload)
-
-    @staticmethod
-    def _build_excerpt_lookup_fingerprint(
-        *,
-        excerpt_id: object,
-        doc_id: object,
-        source_hash: object,
-        span: dict[str, object] | None,
-        text_hash: object,
-        source_strategy: str,
-        retrieval_backend: str,
-        retrieval_mode: str,
-        lookup_resolution: str,
-    ) -> str:
-        return RetrievalService._stable_fingerprint(
-            {
-                "excerpt_id": excerpt_id,
-                "doc_id": doc_id,
-                "source_hash": source_hash,
-                "span": span,
-                "text_hash": text_hash,
-                "source_strategy": source_strategy,
-                "retrieval_backend": retrieval_backend,
-                "retrieval_mode": retrieval_mode,
-                "lookup_resolution": lookup_resolution,
-            }
-        )
-
-    @staticmethod
-    def _query_fingerprint(query: RetrievalQuery) -> str:
-        payload = {
-            "query_text": RetrievalService._normalized_query_text(query.query_text),
-            "scope": query.scope,
-            "intent": query.intent,
-            "constraints": RetrievalService._query_constraints_snapshot(query),
-            "confidentiality_profile": query.confidentiality_profile,
-        }
-        serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-    @staticmethod
-    def _query_constraints_snapshot(query: RetrievalQuery) -> dict[str, object]:
-        return {
-            "max_results": query.constraints.max_results,
-            "doc_types": list(RetrievalService._normalized_doc_types(query.constraints.doc_types)),
-            "date_range": list(query.constraints.date_range)
-            if query.constraints.date_range is not None
-            else None,
-            "require_citations": query.constraints.require_citations,
-            "section_hint": query.constraints.section_hint,
-            "prefer_exact_matches": query.constraints.prefer_exact_matches,
-        }
-
-    @staticmethod
-    def _stable_fingerprint(payload: object) -> str:
-        serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     def _load_doc_meta(self) -> dict[str, dict[str, object]]:
         payload = self._read_encrypted_json(self._root / _DOC_META_FILE, default={})
@@ -4394,15 +3041,102 @@ class RetrievalService:
                 out[key] = value
         return out
 
+    def _verified_doc_meta(self, *, include_retired: bool = False) -> dict[str, dict[str, object]]:
+        cached = self._load_doc_meta()
+        if self._source_bindings is None:
+            return cached
+        active = self._source_bindings()
+        verified = {}
+        for label, entry in cached.items():
+            binding = active.get(label)
+            if binding == (entry.get("doc_version"), entry.get("source_binding")):
+                verified[label] = entry
+            elif binding is not None:
+                # Semantic hits carry their own version proof. Keyword rows
+                # and all cached source fields stay withheld until refreshed.
+                verified[label] = {"doc_version": binding[0], "_canonical_source_only": True}
+            else:
+                # Retired entries record lifecycle evidence. They lack a
+                # verified binding for keyword rows or active source data.
+                verified[label] = {
+                    key: entry[key]
+                    for key in ("doc_version", "lifecycle_status", "lifecycle_transition_fingerprint")
+                    if key in entry
+                }
+        if include_retired and self._retired_source_bindings is not None:
+            # Independently verified historical bindings are usable only in
+            # the raw shortlist. They never become valid current bindings.
+            versions_by_label = {
+                label: version for label, entry in cached.items()
+                if label not in active and isinstance(entry.get("source_binding"), str)
+                and isinstance(version := entry.get("doc_version"), str)
+            }
+            if versions_by_label:
+                for label, (binding, created_at) in self._retired_source_bindings(versions_by_label).items():
+                    if binding == cached[label].get("source_binding"):
+                        verified[label].update(_retired_source_binding=binding, updated_at=created_at)
+        return verified
+
+    @property
+    def _require_keyword_binding(self) -> bool:
+        return self._source_bindings is not None
+
+    @contextmanager
+    def _retrieval_doc_meta_view(self, *, include_retired: bool = False) -> Iterator[None]:
+        """Read the document metadata once for the stages of one retrieval.
+
+        Each read decrypts and parses the whole metadata file.  The stages
+        before ranking (the excluded ids, the keyword shortlist, the candidate
+        filters, the lifecycle evidence and the provenance of each keyword row)
+        share this one copy through ``_retrieval_doc_meta``.  The lifecycle
+        checks made after the strategies have answered (the vector candidate
+        filter and its evidence, the merge and the suppression evidence)
+        read the file afresh once per pass, so a document trashed while a
+        search runs is still withheld. An excerpt lookup holds a view only while
+        it builds the excerpt's provenance, then reads afresh for the lifecycle decision.
+
+        A view already held by this service for the current context is reused.
+        """
+
+        current = _RETRIEVAL_DOC_META_VIEW.get()
+        if current is not None and current[0] is self:
+            yield
+            return
+        token = _RETRIEVAL_DOC_META_VIEW.set((self, self._verified_doc_meta(include_retired=include_retired)))
+        try:
+            yield
+        finally:
+            _RETRIEVAL_DOC_META_VIEW.reset(token)
+
+    def _retrieval_doc_meta(self) -> dict[str, dict[str, object]]:
+        """The metadata of the retrieval in progress, or a fresh read outside one.
+
+        Callers only read the returned mapping.
+        """
+
+        current = _RETRIEVAL_DOC_META_VIEW.get()
+        if current is not None and current[0] is self:
+            return current[1]
+        return self._verified_doc_meta()
+
     def _read_doc_text(self, doc_id: str) -> str:
-        blob = self._root / _DOC_BLOBS / f"{doc_id}.enc"
-        if not blob.exists():
-            raise KeyError(f"unknown doc_id: {doc_id}")
-        return decrypt_bytes(blob.read_bytes(), self._key).decode("utf-8")
+        """Return a document's full text from the store that holds it.
+
+        The cache keeps no copy of a document's text, so without a document
+        authority there is none to return; with one, it is the current version
+        of the active document labelled ``doc_id``.
+        """
+        snapshot = self.document_authority.current_version(doc_id) if self.document_authority is not None else None
+        if snapshot is None:
+            raise KeyError("unknown doc_id")
+        return snapshot["content"]
+
+    def _normalize_and_validate_doc_id(self, doc_id: str) -> str:
+        return _normalize_document_id(doc_id)
 
     def _doc_source_hash(self, doc_id: str, *, doc_meta: dict[str, object] | None = None) -> str:
         if doc_meta is None:
-            doc_meta = self._load_doc_meta().get(doc_id, {})
+            doc_meta = self._verified_doc_meta().get(doc_id, {})
         source_hash = doc_meta.get("source_hash")
         if isinstance(source_hash, str) and source_hash:
             return source_hash
@@ -4415,8 +3149,11 @@ class RetrievalService:
     def _validate_query(self, query: RetrievalQuery) -> None:
         if not query.query_text.strip():
             raise ValueError("query_text is required")
-        if not self._query_terms(query.query_text):
+        query_terms = _fp.query_terms(query.query_text)
+        if not query_terms:
             raise ValueError("query_text must contain at least one searchable term")
+        if len(query_terms) > 100:
+            raise ValueError("query_text cannot contain more than 100 unique searchable terms")
         if query.constraints.max_results < 1:
             raise ValueError("max_results must be greater than zero")
         if query.scope.startswith("section:"):
@@ -4425,8 +3162,10 @@ class RetrievalService:
             doc_scope_id = self._doc_scope_id(query.scope)
             if not doc_scope_id:
                 raise ValueError("doc scope must include a document id")
-            if doc_scope_id not in self._load_doc_meta():
-                raise ValueError(f"unknown doc scope: {doc_scope_id}")
+            # An unknown document is not refused here: like a hidden one, it
+            # leaves the scope with no retrievable candidate, so a scoped
+            # search does not tell a caller whether a hidden document exists.
+            self._normalize_and_validate_doc_id(doc_scope_id)
         if query.scope.startswith("collection:"):
             collection_id = query.scope.split(":", 1)[1].strip()
             if not collection_id:
@@ -4436,157 +3175,168 @@ class RetrievalService:
             raise ValueError("unsupported scope")
         if query.intent not in _SUPPORTED_RETRIEVAL_INTENTS:
             raise ValueError(f"unsupported intent: {query.intent}")
-        if query.confidentiality_profile not in _SUPPORTED_CONFIDENTIALITY_PROFILES:
-            raise ValueError(f"unsupported confidentiality_profile: {query.confidentiality_profile}")
-        if query.confidentiality_profile == "confidential":
-            # No network strategies are enabled in this retrieval implementation.
-            pass
+        if not is_confidentiality_profile(query.confidentiality_profile):
+            raise ValueError("Retrieval query requires a canonical confidentiality profile")
 
-    @staticmethod
-    def _canonicalize_query_scope(query: RetrievalQuery) -> RetrievalQuery:
+    def _canonicalize_query_scope(self, query: RetrievalQuery) -> RetrievalQuery:
         scope = query.scope
         if scope.startswith("doc:"):
             doc_id = scope.split(":", 1)[1].strip()
-            canonical_scope = f"doc:{doc_id}"
-        elif scope.startswith("collection:"):
-            collection_id = scope.split(":", 1)[1].strip()
-            canonical_scope = f"collection:{collection_id}"
+            try:
+                normalized_doc_id = self._normalize_and_validate_doc_id(doc_id)
+            except (ValueError, TypeError):
+                normalized_doc_id = doc_id
+            canonical_scope = f"doc:{normalized_doc_id}"
         else:
             canonical_scope = scope
         if canonical_scope == query.scope:
             return query
         return replace(query, scope=canonical_scope)
 
-    @staticmethod
-    def _safe_title_hint(query: RetrievalQuery, value: str) -> str | None:
-        if not value:
-            return None
-        if query.confidentiality_profile == "confidential":
-            return f"doc:{hashlib.sha256(value.encode('utf-8')).hexdigest()[:10]}"
-        return value[:80]
+    def _title_hint(self, title: str | None, confidentiality_profile: str | None) -> str | None:
+        """Name a document by its title as the confidentiality profile allows.
 
-    @staticmethod
-    def _safe_lookup_title_hint(value: str) -> str | None:
-        if not value:
+        This is the only place a title becomes a hint, so a document carries
+        one name in keyword hits, semantic hits and lookup.
+        Under the confidential profile the name is ``doc:`` and ten hex digits
+        of an HMAC of the stripped title, keyed from the cache key, so a
+        holder of a result cannot confirm a guessed title by hashing it.
+        """
+        if not title:
             return None
-        return f"doc:{hashlib.sha256(value.encode('utf-8')).hexdigest()[:10]}"
+        text = str(title).strip()
+        if not text:
+            return None
+        if enforces_confidentiality(confidentiality_profile):
+            digest = hmac.new(self._title_pseudonym_key(), text.encode("utf-8"), hashlib.sha256).hexdigest()
+            return f"doc:{digest[:10]}"
+        # Cutting at 80 characters can leave a trailing space, and a title hint
+        # with surrounding whitespace is refused when a promotion is admitted.
+        return text[:80].strip()
+
+    def _title_pseudonym_key(self) -> bytes:
+        return hmac.new(self._key, _TITLE_PSEUDONYM_KEY_LABEL, hashlib.sha256).digest()
+
+    # The cache's lock, atomic write and keyword schema live in
+    # ``retrieval.cache_storage``; where the cache is kept is the
+    # cache_storage collaborator's.
+    _atomic_write_bytes = _cache_storage._atomic_write_bytes
+    _document_update_transaction = _cache_storage._document_update_transaction
+    _initialize_fts_schema = _cache_storage._initialize_fts_schema
+
+    def _require_open(self) -> None:
+        # The key is dropped when the service is closed with its project; a
+        # closed service must not read a cache as empty, nor write one.
+        if self._key is None:
+            raise RuntimeError("The search index was closed with its project.")
+
+    def _read_cache_bytes(self, path: Path) -> bytes | None:
+        return self.cache_storage.read_bytes(path)
+
+    def _write_cache_bytes(self, path: Path, payload: bytes) -> None:
+        self.cache_storage.write_bytes(path, payload)
 
     def _read_encrypted_json(self, path: Path, *, default: object) -> object:
-        if not path.exists():
-            return default
-        plaintext = decrypt_bytes(path.read_bytes(), self._key)
+        """The cache metadata at ``path``, or ``default`` when there is none.
+
+        Checked first: a closed service must not read a damaged file as an
+        empty cache below and then write one.  A file that does not
+        authenticate or parse is refused, unless the cache storage reads it
+        as an empty cache (``metadata_unreadable``).
+        """
+        self._require_open()
         try:
-            return json.loads(plaintext.decode("utf-8"))
-        except json.JSONDecodeError:
+            return _cache_storage._read_encrypted_json(self, path, default=default)
+        except ValueError as error:
+            if not self.cache_storage.metadata_unreadable(error):
+                raise
             return default
 
     def _write_encrypted_json(self, path: Path, payload: object) -> None:
-        plaintext = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        path.write_bytes(encrypt_bytes(plaintext, self._key))
-
-    def _load_or_create_key(self) -> bytes:
-        path = self._root / _KEY_FILE
-        if path.exists():
-            raw = path.read_bytes()
-            if len(raw) < 32:
-                raise ValueError("retrieval key file invalid")
-            return raw[:32]
-        raw = (uuid.uuid4().bytes + uuid.uuid4().bytes)[:32]
-        path.write_bytes(raw)
-        return raw
+        self._require_open()
+        _cache_storage._write_encrypted_json(self, path, payload)
 
     @contextmanager
     def _connect_fts_db(self) -> Iterator[sqlite3.Connection]:
-        with NamedTemporaryFile(prefix="retrieval_fts_", suffix=".sqlite3", delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-        try:
-            db_path = self._root / _FTS_DB_FILE
-            if db_path.exists():
-                plaintext = decrypt_bytes(db_path.read_bytes(), self._key)
-                tmp_path.write_bytes(plaintext)
-            conn = sqlite3.connect(str(tmp_path))
-            conn.row_factory = sqlite3.Row
-            try:
-                self._initialize_fts_schema(conn)
-                yield conn
-                conn.commit()
-            finally:
-                conn.close()
-            encrypted = encrypt_bytes(tmp_path.read_bytes(), self._key)
-            out_tmp = db_path.with_suffix(".tmp")
-            out_tmp.write_bytes(encrypted)
-            out_tmp.replace(db_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        """A keyword-index connection whose writes are kept when it closes without error."""
+        with self.cache_storage.keyword_connection(self._initialize_fts_schema) as conn:
+            yield conn
 
-    def _initialize_fts_schema(self, conn: sqlite3.Connection) -> None:
-        conn.execute(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS fts_entries USING fts5(
-              doc_id UNINDEXED,
-              excerpt_id UNINDEXED,
-              doc_type UNINDEXED,
-              title_hint UNINDEXED,
-              char_start UNINDEXED,
-              char_end UNINDEXED,
-              text,
-              tokenize = 'unicode61'
-            )
-            """
-        )
+    @contextmanager
+    def _read_fts_db(self) -> Iterator[sqlite3.Connection]:
+        """A keyword-index connection for a query that changes nothing.
+
+        The base storage hands out the connection writes use
+        (_connect_fts_db).  The trust service's storage borrows the project
+        image read-only instead, so a keyword query does not serialize and
+        compare the whole image when it ends.
+        """
+        with self.cache_storage.keyword_read_connection(self._connect_fts_db) as conn:
+            yield conn
 
     def _query_fts_db(self, sql: str, params: tuple[object, ...]) -> list[sqlite3.Row]:
-        with self._connect_fts_db() as conn:
+        metadata = self._retrieval_doc_meta() if self._require_keyword_binding else {}
+
+        def binding_matches(doc_id: str, row_binding: str | None, include_retired: int) -> bool:
+            entry = metadata.get(doc_id, {})
+            return row_binding is not None and (
+                row_binding == entry.get("source_binding")
+                or (bool(include_retired) and row_binding == entry.get("_retired_source_binding"))
+            )
+
+        with self._read_fts_db() as conn:
+            conn.create_function(_SQL_CASEFOLD_FUNCTION, 1, _sql_casefold, deterministic=True)
+            if self._require_keyword_binding:
+                conn.create_function(_SQL_SOURCE_BINDING_FUNCTION, 3, binding_matches, deterministic=True)
             rows = conn.execute(sql, params).fetchall()
         return rows
 
+    def _fts_source_binding_filter(self, *, include_retired: bool = False) -> str:
+        if self._require_keyword_binding:
+            return f" AND {_SQL_SOURCE_BINDING_FUNCTION}(doc_id, source_binding, {int(include_retired)})"
+        return ""
+
     def _fetch_fts_row(self, excerpt_id: str) -> sqlite3.Row | None:
         rows = self._query_fts_db(
-            "SELECT doc_id, excerpt_id, doc_type, title_hint, char_start, char_end, text FROM fts_entries "
-            "WHERE excerpt_id = ? LIMIT 1",
+            "SELECT doc_id, excerpt_id, doc_type, title_hint, char_start, char_end, text, source_binding "
+            "FROM fts_entries WHERE excerpt_id = ? LIMIT 1",
             (excerpt_id,),
         )
         return rows[0] if rows else None
 
     @staticmethod
     def _build_fts_match_query(query_text: str) -> tuple[str, tuple[str, ...]]:
-        terms = RetrievalService._query_terms(query_text)
-        if terms:
-            return " OR ".join(f'"{term}"' for term in terms), tuple(terms)
-        raise ValueError("query_text must contain at least one searchable term")
+        terms = _fp.query_terms(query_text)
+        return _fp.fts_match_expression(terms), terms
 
     @staticmethod
     def _fts_match_query_fingerprint(query_text: str) -> str:
-        match_query, query_terms = RetrievalService._build_fts_match_query(query_text)
-        return RetrievalService._stable_fingerprint(
-            {
-                "retrieval_backend": "sqlite_fts",
-                "retrieval_mode": "fts_first",
-                "match_query": match_query,
-                "query_terms": list(query_terms),
-            }
-        )
+        return _fp.fts_match_query_fingerprint(_fp.query_terms(query_text))
 
-    @staticmethod
-    def _normalized_doc_types(doc_types: tuple[str, ...]) -> tuple[str, ...]:
-        return _canonicalize_doc_types(doc_types)
 
-    @staticmethod
-    def _matched_query_terms(query_terms: tuple[str, ...], text: str) -> tuple[str, ...]:
-        text_terms = set(RetrievalService._query_terms(text))
-        return tuple(term for term in query_terms if term in text_terms)
+# Rules the application's durable basket stores retrieval promotions under and
+# checks them against when it loads them. A change to any of them makes every
+# stored promotion fail validation at the next start, so they are named here as
+# this module's contract with that caller instead of being reached as private
+# helpers. The caller imports them lazily, inside the functions that need them,
+# so importing the engine still does not import retrieval. The fingerprint and
+# span rules live in the fingerprints module; these are the same functions.
 
-    @staticmethod
-    def _query_terms(query_text: str) -> tuple[str, ...]:
-        terms: list[str] = []
-        seen: set[str] = set()
-        for term in re.findall(r"\w+", query_text.casefold()):
-            if term in seen:
-                continue
-            seen.add(term)
-            terms.append(term)
-        return tuple(terms)
+stable_fingerprint = _fp.stable_fingerprint
+canonicalize_span = _fp.canonicalize_span
+build_excerpt_fingerprint = _fp.build_excerpt_fingerprint
 
-    @staticmethod
-    def _normalized_query_text(query_text: str) -> str:
-        return " ".join(query_text.casefold().split())
+
+def basket_item_add_kwargs_from_promotion_item(
+    promotion_item: dict[str, object],
+) -> dict[str, object]:
+    """Validate a promotion item and return the basket-item fields it admits."""
+    return _basket_item_add_kwargs_from_promotion_item(promotion_item)
+
+
+# The serialized views of a result live in retrieval.bundles, which imports this
+# module's names; it is imported last so those names exist whichever module is
+# imported first.  Nothing here calls it any longer (the result and hit records
+# import it when a view is asked for), but importing the service still loads
+# it, as it did when the result was defined here.
+from exegesis_engine.retrieval import bundles as _bundles  # noqa: E402,F401

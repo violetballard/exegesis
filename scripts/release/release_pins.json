@@ -1,0 +1,7 @@
+{
+  "version": "0.1.0.dev3",
+  "bundle_id": "studio.exegesis.developer",
+  "wezterm_tag": "20240203-110809-5046fc22",
+  "wezterm_revision": "5046fc225992db6ba2ef8812743fadfdfe4b184a",
+  "sqlite_lembed_revision": "4e3589aa8f2b280c3fc1c5eac887679e3136da4b"
+}

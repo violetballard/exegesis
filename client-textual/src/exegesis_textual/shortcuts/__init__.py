@@ -1,5 +1,3 @@
-"""Shortcut helpers for the Textual shell scaffold."""
+"""Keyboard shortcut helpers for the Exegesis Textual client."""
 
-from exegesis_textual.shortcuts.footer import footer_hint
-
-__all__ = ["footer_hint"]
+__all__: list[str] = []

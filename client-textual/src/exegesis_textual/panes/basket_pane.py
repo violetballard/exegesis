@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -12,6 +11,7 @@ from textual.widgets import OptionList
 from textual.widgets.option_list import Option
 
 from exegesis_textual.panes import PaneCopy
+from exegesis_textual.panes.document_pane import load_document_fixture_content
 
 BASKET_PANE_COPY = PaneCopy(
     pane_id="basket-pane",
@@ -20,20 +20,12 @@ BASKET_PANE_COPY = PaneCopy(
     bullets=(
         "The basket should contain only excerpts and whole documents.",
         "Excerpts should read like saved selections, with source file context attached.",
-        "Documents in the basket should open or select the matching document tab.",
+        "Select an item to inspect its source. Use the Inspector link to open the document.",
     ),
 )
 
 BASKET_EXCERPTS_LIST_ID = "basket-excerpts-list"
 BASKET_DOCUMENTS_LIST_ID = "basket-documents-list"
-
-
-def _fixture_content(filename: str) -> str:
-    path = Path(__file__).parents[1] / "workflow" / "prompts" / filename
-    try:
-        return path.read_text(encoding="utf-8").strip() + "\n"
-    except OSError:
-        return ""
 
 
 @dataclass
@@ -53,6 +45,7 @@ class BasketEntry:
     captured_at: str | None = None
     selection_start: int | None = None
     selection_end: int | None = None
+    source_reference_at: str | None = None
 
 
 INITIAL_BASKET_ENTRIES = (
@@ -66,10 +59,10 @@ INITIAL_BASKET_ENTRIES = (
         "A supporting memo promoted into the basket for the demo workflow.",
         (
             "Whole files can live in the basket alongside excerpts.",
-            "Selecting this should open or focus the matching document tab.",
+            "Select this item to inspect it, then use the Inspector link to open its source.",
             "Memos carry writer intent and should strongly shape drafting.",
         ),
-        _fixture_content("data_memo_1.md"),
+        load_document_fixture_content("data_memo_1.md"),
         document_slug="project-demo-essay",
     ),
 )
@@ -105,16 +98,29 @@ class BasketPane(Vertical):
     def entries(self) -> dict[str, BasketEntry]:
         return self._entries
 
+    def _list_for_kind(self, kind: str) -> OptionList:
+        """Excerpts live in the left list; every other entry kind is shown as a document."""
+        return self.query_one(f"#{BASKET_EXCERPTS_LIST_ID if kind == 'excerpt' else BASKET_DOCUMENTS_LIST_ID}", OptionList)
+
+    def _option_lists(self) -> list[OptionList]:
+        return [self._list_for_kind("excerpt"), self._list_for_kind("document")]
+
     def focus_primary(self) -> None:
-        self.query_one(f"#{BASKET_EXCERPTS_LIST_ID}", OptionList).focus()
+        lists = self._option_lists()
+        for target in lists:
+            if target.option_count:
+                for other in lists:
+                    if other is not target:
+                        other.highlighted = None
+                target.highlighted = 0
+                target.focus()
+                return
+        lists[0].focus()
 
     def add_entry(self, entry: BasketEntry) -> None:
-        list_id = BASKET_EXCERPTS_LIST_ID if entry.kind == "excerpt" else BASKET_DOCUMENTS_LIST_ID
-        target_list = self.query_one(f"#{list_id}", OptionList)
+        target_list = self._list_for_kind(entry.kind)
         if entry.slug in self._entries:
-            old = self._entries[entry.slug]
-            old_list_id = BASKET_EXCERPTS_LIST_ID if old.kind == "excerpt" else BASKET_DOCUMENTS_LIST_ID
-            self.query_one(f"#{old_list_id}", OptionList).remove_option(entry.slug)
+            self._list_for_kind(self._entries[entry.slug].kind).remove_option(entry.slug)
         self._entries[entry.slug] = entry
         prompt = basket_entry_prompt(entry)
         target_list.add_option(Option(prompt, id=entry.slug))
@@ -126,8 +132,7 @@ class BasketPane(Vertical):
         return self._entries.get(slug)
 
     def selected_entry(self) -> BasketEntry | None:
-        for list_id in (BASKET_EXCERPTS_LIST_ID, BASKET_DOCUMENTS_LIST_ID):
-            option_list = self.query_one(f"#{list_id}", OptionList)
+        for option_list in sorted(self._option_lists(), key=lambda item: not item.has_focus):
             option = option_list.highlighted_option
             if option is not None and option.id in self._entries:
                 return self._entries[option.id]
@@ -137,8 +142,7 @@ class BasketPane(Vertical):
         entry = self.get_entry(slug)
         if entry is None:
             return None
-        list_id = BASKET_EXCERPTS_LIST_ID if entry.kind == "excerpt" else BASKET_DOCUMENTS_LIST_ID
-        self.query_one(f"#{list_id}", OptionList).remove_option(entry.slug)
+        self._list_for_kind(entry.kind).remove_option(entry.slug)
         self._entries.pop(entry.slug, None)
         self._sync_subtitle()
         return entry
@@ -152,10 +156,7 @@ class BasketPane(Vertical):
             self.remove_entry(slug)
 
     def has_list_focus(self) -> bool:
-        return any(
-            self.query_one(f"#{list_id}", OptionList).has_focus
-            for list_id in (BASKET_EXCERPTS_LIST_ID, BASKET_DOCUMENTS_LIST_ID)
-        )
+        return any(option_list.has_focus for option_list in self._option_lists())
 
     def action_request_delete(self) -> None:
         if self.has_list_focus():

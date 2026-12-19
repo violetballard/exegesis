@@ -7,20 +7,32 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 from textual.widgets import Markdown, OptionList
 
+from exegesis_textual.actions.registry import AppActionResult
 from exegesis_textual.layout.modals import TranscriptWarningModal
-from exegesis_engine.state.models import BasketItem
+from exegesis_engine.api import BasketItem
+from exegesis_engine.api.durable_basket import BasketSourceTarget
 from exegesis_textual.panes.basket_pane import (
     BASKET_DOCUMENTS_LIST_ID,
     BASKET_EXCERPTS_LIST_ID,
     BasketEntry,
     BasketPane,
 )
-from exegesis_textual.panes.document_pane import DOCUMENT_FIXTURES, DocumentPane
-from exegesis_textual.panes.project_pane import ProjectPane
+from exegesis_textual.panes.document_pane import DocumentPane, fixture_is_transcript
+from exegesis_textual.panes.inspector_pane import InspectorPane
+from exegesis_textual.panes.project_browser_tree import ProjectBrowserTree
 from exegesis_textual.services.imports import is_safe_external_link
 
 
 class BasketControllerMixin:
+    def _basket_entry_is_transcript(self, entry: BasketEntry) -> bool:
+        fixture = self.document_registry.get(entry.source_document_slug or "")
+        if entry.source_document_type == "transcript" or (fixture is not None and fixture_is_transcript(fixture)):
+            return True
+        return self._engine_adapter.is_transcript_basket_item(BasketItem(
+            id=entry.slug, item_type=entry.kind, label=entry.source,
+            payload={"source_document_id": entry.source_document_id, "source_document_type": entry.source_document_type},
+        ))
+
     async def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         basket_entry = self.query_one(BasketPane).get_entry(event.option.id)
         if basket_entry is not None:
@@ -41,7 +53,7 @@ class BasketControllerMixin:
             if href.startswith("exegesis://basket/"):
                 event.stop()
                 event.prevent_default()
-                await self._open_basket_snapshot_link(href)
+                await self._open_basket_entry_link(href)
                 return
             if not is_safe_external_link(href):
                 event.stop()
@@ -54,39 +66,75 @@ class BasketControllerMixin:
         event.prevent_default()
         parsed = urlparse(href)
         slug = unquote(parsed.path.lstrip("/"))
-        if not slug or slug not in DOCUMENT_FIXTURES:
+        if not slug or slug not in self.document_registry:
             self._set_status("Linked document is no longer available.")
             return
         query = parse_qs(parsed.query)
         start = self._first_int_query_value(query, "start")
         end = self._first_int_query_value(query, "end")
+        await self._open_inspector_document(slug, start, end)
+
+    async def _open_inspector_document(self, slug: str, start: int | None, end: int | None) -> None:
         document_pane = self.query_one(DocumentPane)
         if start is not None and end is not None:
-            await document_pane.open_document_with_selection(slug, (start, end))
+            result = await self.dispatch_app_action("open_search_result", {"document_slug": slug, "start": start, "end": end}, source="button")
         else:
-            await document_pane.open_document(slug)
+            result = await self.dispatch_app_action("open_document", {"document": slug}, source="button")
+        if result.status != "completed":
+            self._set_status(result.message)
+            return
+        document_pane.focus_editor()
         self._sync_save_controls()
-        self._show_document_subject(DOCUMENT_FIXTURES[slug])
-        self._set_status(f"Opened {DOCUMENT_FIXTURES[slug].title} from inspector.")
+        self._show_document_subject(self.document_registry[slug])
+        self._set_status(f"Opened {self.document_registry[slug].title} from inspector.")
 
-    async def _open_basket_snapshot_link(self, href: str) -> None:
+    async def on_inspector_pane_go_to_excerpt_requested(self, message: InspectorPane.GoToExcerptRequested) -> None:
+        await self._go_to_basket_excerpt(message.entry_id)
+
+    async def _go_to_basket_excerpt(self, entry_id: str) -> None:
+        entry = self.query_one(BasketPane).get_entry(entry_id)
+        if entry is None or not self._basket_excerpt_can_navigate(entry):
+            self.notify("The excerpt's source passage is no longer available.", severity="warning")
+            return
+        slug, start, end = entry.source_document_slug, entry.selection_start, entry.selection_end
+        assert slug is not None and start is not None and end is not None
+        content = self.document_registry[slug].content
+        if end > len(content) or content[start:end].strip() != entry.content:
+            self.notify("The source changed. The saved excerpt no longer matches that location.", severity="warning")
+            return
+        await self._open_inspector_document(slug, start, end)
+
+    async def _open_basket_entry_link(self, href: str) -> None:
         parsed = urlparse(href)
         basket_slug = unquote(parsed.path.lstrip("/"))
         entry = self.query_one(BasketPane).get_entry(basket_slug)
         if entry is None:
             self._set_status("Basket snapshot is no longer available.")
             return
+        if entry.source_status != "source_deleted":
+            await self._go_to_basket_excerpt(basket_slug)
+            return
         document_pane = self.query_one(DocumentPane)
+        is_transcript = self._basket_entry_is_transcript(entry)
         await document_pane.open_readonly_snapshot(
             slug=self._basket_snapshot_slug(entry),
             title=entry.source,
             content=entry.content,
-            document_type="excerpt" if entry.kind == "excerpt" else entry.source_document_type,
+            document_type="transcript" if is_transcript else ("excerpt" if entry.kind == "excerpt" else entry.source_document_type),
             status="source_deleted",
             focus=False,
+            source_document_id=self._basket_capture_history_id(entry),
         )
-        self._sync_save_controls()
+        self._show_document_subject(document_pane.active_document)
         self._set_status(f"Opened deleted-source basket snapshot: {entry.source}.")
+
+    def _basket_capture_history_id(self, entry: BasketEntry) -> str | None:
+        bound_at = entry.source_reference_at or entry.captured_at
+        if entry.source_document_id is None or bound_at is None:
+            return entry.source_document_id
+        return self._engine_adapter.service.resolve_basket_capture_document_id(
+            entry.source_document_id, bound_at,
+        )
 
     def _first_int_query_value(self, query: dict[str, list[str]], key: str) -> int | None:
         values = query.get(key)
@@ -97,50 +145,22 @@ class BasketControllerMixin:
         except ValueError:
             return None
 
-    def on_document_pane_excerpt_requested(self, message: DocumentPane.ExcerptRequested) -> None:
-        active = DOCUMENT_FIXTURES.get(message.slug)
-        if active is None:
-            self._set_status("Selected document is no longer available.")
-            return
-        excerpt_text = message.excerpt_text.strip()
-        if not excerpt_text:
-            self._set_status("Select text or place the cursor in a non-empty document first.")
-            return
-        document_id = self._document_id_by_slug.get(message.slug, active.location)
-        item_id = f"excerpt:{document_id}:{message.start}-{message.end}"
-        items = self._engine_adapter.add_excerpt_to_basket(
-            item_id=item_id,
-            label=f"Excerpt from {active.title}",
-            source_document_id=document_id,
-            source_document_type=active.document_type,
-            selected_text=excerpt_text,
-            start=message.start,
-            end=message.end,
-            metadata={
-                "source_document_slug": message.slug,
-                "source_title": active.title,
-                **self._basket_source_metadata(),
-            },
-        )
-        entry = self._sync_basket_from_engine_items(items, selected_item_id=item_id)
-        self._set_status(f"Added excerpt from {active.title} to the basket.")
-        self._show_basket_subject(entry)
+    async def on_document_pane_excerpt_requested(self, message: DocumentPane.ExcerptRequested) -> None:
+        result = await self.dispatch_app_action("add_excerpt_to_basket",
+            {"document": message.slug, "excerpt": message.excerpt_text, "start": message.start, "end": message.end}, source="button")
+        self._set_status(result.message)
 
-    def on_document_pane_document_requested(self, message: DocumentPane.DocumentRequested) -> None:
-        active = DOCUMENT_FIXTURES.get(message.slug)
-        if active is None:
-            self._set_status("Selected document is no longer available.")
-            return
-        if not self._add_document_slug_to_basket(message.slug):
-            return
+    async def on_document_pane_document_requested(self, message: DocumentPane.DocumentRequested) -> None:
+        result = await self.dispatch_app_action("add_document_to_basket", {"document": message.slug}, source="button")
+        self._set_status(result.message)
 
     def _add_document_slug_to_basket(self, slug: str) -> bool:
-        active = DOCUMENT_FIXTURES.get(slug)
+        active = self.document_registry.get(slug)
         if active is None:
             return False
-        if active.is_transcript and not self._current_project_is_confidential():
+        if fixture_is_transcript(active) and not self._current_project_is_confidential():
             self.push_screen(TranscriptWarningModal())
-            self._set_status("Transcript blocked from basket in non-confidential project mode.")
+            self._set_status("Transcript blocked from basket in non-confidential model mode.")
             return False
         document_id = self._document_id_by_slug.get(slug, active.location)
         item_id = f"document:{document_id}"
@@ -181,7 +201,7 @@ class BasketControllerMixin:
 
     def _refresh_basket_from_engine(self) -> None:
         basket = self.query_one(BasketPane)
-        items = list(self._engine_adapter.state.basket.items)
+        items = self._engine_adapter.service.basket_snapshot().items
         seen = {item.id for item in items}
         for slug in list(basket.entries):
             if slug not in seen:
@@ -192,41 +212,47 @@ class BasketControllerMixin:
 
     def _basket_source_metadata(self) -> dict[str, str]:
         return {
-            "captured_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+            "captured_at": datetime.now(timezone.utc).isoformat(),
             "source_status": "current",
         }
 
     def _basket_entry_from_engine_item(self, item: BasketItem) -> BasketEntry:
         payload = dict(item.payload)
         if item.item_type == "document":
-            document_id = str(payload.get("document_id") or "")
-            shell_slug = str(payload.get("source_document_slug") or self._slug_for_document_id(document_id) or "")
-            title = str(payload.get("source_title") or item.label)
-            document_type = str(payload.get("document_type") or "document")
-            content = str(payload.get("content") or "")
-            source_status = str(payload.get("source_status") or "current")
-            captured_at = str(payload.get("captured_at") or "")
-            return BasketEntry(
-                slug=item.id,
-                kind="document",
-                title="Document",
-                source=title,
-                source_document_slug=shell_slug or None,
-                source_document_type=document_type,
-                summary="",
-                bullets=(
-                    f"Source file: {document_id}",
-                    f"Source status: {source_status.replace('_', ' ')}",
-                    f"Captured at: {captured_at or 'unknown'}",
-                ),
-                content=content,
-                document_slug=shell_slug or None,
-                source_document_id=document_id or None,
-                source_status=source_status,
-                captured_at=captured_at or None,
-            )
+            return self._document_basket_entry(item, payload)
+        return self._excerpt_basket_entry(item, payload)
+
+    def _document_basket_entry(self, item: BasketItem, payload: dict) -> BasketEntry:
+        document_id = str(payload.get("document_id") or "")
+        shell_slug = str(self._slug_for_document_id(document_id) or "")
+        title = str(payload.get("source_title") or item.label)
+        document_type = str(payload.get("document_type") or "document")
+        content = str(payload.get("content") or "")
+        source_status = str(payload.get("source_status") or "current")
+        captured_at = str(payload.get("captured_at") or "")
+        return BasketEntry(
+            slug=item.id,
+            kind="document",
+            title="Document",
+            source=title,
+            source_document_slug=shell_slug or None,
+            source_document_type=document_type,
+            summary="",
+            bullets=(
+                f"Source file: {document_id}",
+                f"Captured at: {captured_at or 'unknown'}",
+            ),
+            content=content,
+            document_slug=shell_slug or None,
+            source_document_id=document_id or None,
+            source_reference_at=str(payload.get("source_reference_at") or "") or None,
+            source_status=source_status,
+            captured_at=captured_at or None,
+        )
+
+    def _excerpt_basket_entry(self, item: BasketItem, payload: dict) -> BasketEntry:
         source_document_id = str(payload.get("source_document_id") or "")
-        shell_slug = str(payload.get("source_document_slug") or self._slug_for_document_id(source_document_id) or "")
+        shell_slug = str(self._slug_for_document_id(source_document_id) or "")
         title = str(payload.get("source_title") or item.label)
         document_type = str(payload.get("source_document_type") or "document")
         selected_text = str(payload.get("selected_text") or "")
@@ -244,12 +270,12 @@ class BasketControllerMixin:
             summary="",
             bullets=(
                 f"Source file: {source_document_id}",
-                f"Source status: {source_status.replace('_', ' ')}",
                 f"Captured at: {captured_at or 'unknown'}",
             ),
             content=selected_text,
             document_slug=shell_slug or None,
             source_document_id=source_document_id or None,
+            source_reference_at=str(payload.get("source_reference_at") or "") or None,
             source_status=source_status,
             captured_at=captured_at or None,
             selection_start=selection_start,
@@ -257,22 +283,13 @@ class BasketControllerMixin:
         )
 
     def _slug_for_document_id(self, document_id: str) -> str | None:
-        return next((slug for slug, candidate in self._document_id_by_slug.items() if candidate == document_id), None)
-
-    def _basket_item_matches_source(
-        self,
-        item: BasketItem,
-        *,
-        source_document_id: str | None = None,
-        source_document_slug: str | None = None,
-    ) -> bool:
-        payload = item.payload
-        candidate_id = str(payload.get("document_id") or payload.get("source_document_id") or "")
-        candidate_slug = str(payload.get("source_document_slug") or self._slug_for_document_id(candidate_id) or "")
-        return bool(
-            (source_document_id and candidate_id == source_document_id)
-            or (source_document_slug and candidate_slug == source_document_slug)
-        )
+        direct = next((slug for slug, candidate in self._document_id_by_slug.items() if candidate == document_id), None)
+        if direct is not None:
+            return direct
+        label = self._engine_adapter.active_document_label(document_id)
+        if label is None:
+            return None
+        return next((slug for slug, candidate in self._document_id_by_slug.items() if candidate == label), None)
 
     def _mark_basket_sources(
         self,
@@ -281,22 +298,8 @@ class BasketControllerMixin:
         source_document_slug: str | None = None,
         status: str,
     ) -> None:
-        changed = False
-        updated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        for item in self._engine_adapter.state.basket.items:
-            if not self._basket_item_matches_source(
-                item,
-                source_document_id=source_document_id,
-                source_document_slug=source_document_slug,
-            ):
-                continue
-            current = str(item.payload.get("source_status") or "current")
-            if current == "source_deleted" or current == status:
-                continue
-            item.payload["source_status"] = status
-            item.payload["source_status_updated_at"] = updated_at
-            changed = True
-        if changed:
+        target = BasketSourceTarget(source_document_id, source_document_slug, tuple(self._document_id_by_slug.items()))
+        if self._engine_adapter.project_basket_source_status(target, status=status):
             self._refresh_basket_from_engine()
             self._refresh_notebook_context_meter()
 
@@ -309,77 +312,81 @@ class BasketControllerMixin:
         new_source_document_slug: str,
         source_title: str,
     ) -> None:
-        changed = False
-        updated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        for item in self._engine_adapter.state.basket.items:
-            if not self._basket_item_matches_source(
-                item,
-                source_document_id=old_source_document_id,
-                source_document_slug=old_source_document_slug,
-            ):
-                continue
-            current = str(item.payload.get("source_status") or "current")
-            if current == "source_deleted":
-                continue
-            if item.item_type == "document":
-                item.payload["document_id"] = new_source_document_id
-            else:
-                item.payload["source_document_id"] = new_source_document_id
-            item.payload["source_document_slug"] = new_source_document_slug
-            item.payload["source_title"] = source_title
-            item.payload["source_status"] = "restored"
-            item.payload["source_status_updated_at"] = updated_at
-            changed = True
-        if changed:
+        target = BasketSourceTarget(
+            old_source_document_id, old_source_document_slug, tuple(self._document_id_by_slug.items()),
+        )
+        if self._engine_adapter.project_basket_restore_display(
+            target, source_document_id=new_source_document_id,
+            source_slug=new_source_document_slug, source_title=source_title,
+        ):
+            self._refresh_basket_from_engine()
+            self._refresh_notebook_context_meter()
+
+    def _rebind_basket_sources_to_trash(
+        self,
+        *,
+        old_source_document_id: str | None,
+        old_source_document_slug: str | None,
+        trash_source_document_slug: str,
+        source_title: str,
+    ) -> None:
+        target = BasketSourceTarget(
+            old_source_document_id, old_source_document_slug, tuple(self._document_id_by_slug.items()),
+        )
+        if self._engine_adapter.project_basket_trash_display(
+            target, source_slug=trash_source_document_slug, source_title=source_title,
+        ):
             self._refresh_basket_from_engine()
             self._refresh_notebook_context_meter()
 
     def _add_marked_project_documents_to_basket(self) -> bool:
-        marked = self.query_one(ProjectPane).marked_entry_infos(kinds={"entry"})
-        eligible = [info for info in marked if info.slug is not None and info.slug in DOCUMENT_FIXTURES]
+        marked = self.query_one(ProjectBrowserTree).marked_entry_infos(kinds={"entry"})
+        eligible = [info.slug for info in marked if info.slug is not None and info.slug in self.document_registry]
         if not eligible:
             return False
         added = 0
         blocked = 0
-        for info in eligible:
-            if info.slug is None:
-                continue
-            fixture = DOCUMENT_FIXTURES.get(info.slug)
+        for slug in eligible:
+            fixture = self.document_registry.get(slug)
             if fixture is None:
                 continue
-            if fixture.is_transcript and not self._current_project_is_confidential():
+            if fixture_is_transcript(fixture) and not self._current_project_is_confidential():
                 blocked += 1
-                continue
-            if self._add_document_slug_to_basket(info.slug):
+            elif self._add_document_slug_to_basket(slug):
                 added += 1
         if blocked:
             self.push_screen(TranscriptWarningModal())
         if added:
-            self.query_one(ProjectPane).clear_marked_entries({info.slug for info in eligible if info.slug is not None})
-        if added and blocked:
-            self._set_status(f"Added {added} documents to the basket. Blocked {blocked} transcript documents.")
-        elif added:
-            self._set_status(f"Added {added} documents to the basket.")
-        elif blocked:
-            self._set_status("Transcript documents are blocked from basket in non-confidential project mode.")
+            self.query_one(ProjectBrowserTree).clear_marked_entries(set(eligible))
+        status = _marked_documents_basket_status(added, blocked)
+        if status is not None:
+            self._set_status(status)
         return True
 
-    def _delete_selected_basket_item(self) -> None:
+    def _delete_selected_basket_item(self) -> AppActionResult:
         selected = self.query_one(BasketPane).selected_entry()
         if selected is None:
-            self._set_status("Select a basket item first.")
-            return
+            message = "Select a basket item first."
+            self._set_status(message)
+            return AppActionResult("failed", message)
         items = self._engine_adapter.remove_basket_item(selected.slug)
         self.query_one(BasketPane).remove_entry(selected.slug)
         if items:
             self._sync_basket_from_engine_items(items, selected_item_id=items[-1].id)
-        self._set_status(f"Removed {selected.source} from the basket.")
-        self._show_subject(
-            "Basket",
-            "Promoted context.",
-            (
-                "Add excerpts or whole documents from the document pane.",
-                "Selected basket items can be removed with Delete.",
-            ),
-            None,
-        )
+        else:
+            self._refresh_notebook_context_meter()
+        message = f"Removed {selected.source} from the basket."
+        self._set_status(message)
+        self._show_document_subject(self.query_one(DocumentPane).active_document, refresh_notebook_context=False)
+        return AppActionResult("completed", message)
+
+
+def _marked_documents_basket_status(added: int, blocked: int) -> str | None:
+    """Status line after adding marked documents; None when nothing was added or blocked."""
+    if added and blocked:
+        return f"Added {added} documents to the basket. Blocked {blocked} transcript documents."
+    if added:
+        return f"Added {added} documents to the basket."
+    if blocked:
+        return "Transcript documents are blocked from basket in non-confidential model mode."
+    return None

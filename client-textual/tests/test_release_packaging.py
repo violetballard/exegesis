@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from textual._xterm_parser import XTermParser
 
 from exegesis_textual.app import main as app_main
 from exegesis_textual.desktop.launcher import TERMINAL_CHILD_ENV, build_wezterm_command, release_child_environment
@@ -41,6 +46,56 @@ def _load_release_script(name: str):
 
 
 class ReleasePackagingTests(unittest.TestCase):
+    def test_sqlite_overlay_refuses_mismatched_python_before_network(self) -> None:
+        overlay = _load_release_script("enable_sqlite_extensions.py")
+        with tempfile.TemporaryDirectory() as temp, patch.object(overlay, "fetch") as fetch:
+            app = Path(temp) / "Exegesis.app"
+            headers = app / "Contents/Frameworks/Python.framework/Versions/3.12/include/python3.12"
+            headers.mkdir(parents=True)
+            (headers / "patchlevel.h").write_text('#define PY_VERSION "3.12.9"\n')
+            with self.assertRaisesRegex(ValueError, "version changed"):
+                overlay.build(app, Path(temp) / "cache")
+            fetch.assert_not_called()
+
+    def test_sqlite_overlay_verifies_cached_source(self) -> None:
+        overlay = _load_release_script("enable_sqlite_extensions.py")
+        with tempfile.TemporaryDirectory() as temp, patch("urllib.request.urlopen") as download:
+            cache = Path(temp)
+            (cache / "source.tgz").write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                overlay.fetch("https://example.invalid/source.tgz", "0" * 64, cache)
+            download.assert_not_called()
+
+    def test_native_manifest_hashes_signed_bytes(self) -> None:
+        from types import SimpleNamespace
+        bundler = _load_release_script("bundle_native_extensions.py")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = root / "Exegesis.app"
+            (app / "Contents").mkdir(parents=True)
+            (app / "Contents/Info.plist").write_text("fixture")
+            extension = root / "lembed0.dylib"
+            extension.write_bytes(b"unsigned")
+            (root / "lembed0.dylib.source-revision").write_text(bundler.SOURCE_REVISION + "\n")
+
+            def run(command, **kwargs):
+                if command[0] == "codesign":
+                    Path(command[-1]).write_bytes(b"signed")
+                return SimpleNamespace(stdout="lembed0.dylib:\n\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0)\n")
+
+            with patch.object(bundler.subprocess, "run", side_effect=run):
+                bundler.install(app, extension)
+            manifest = json.loads((app / "Contents/Resources/extensions/manifest.json").read_text())
+            self.assertEqual(manifest["lembed0.dylib"], hashlib.sha256(b"signed").hexdigest())
+
+    def test_packaged_runtime_includes_project_envelope_crypto(self) -> None:
+        import tomllib
+
+        config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        requires = config["tool"]["briefcase"]["app"]["exegesis_textual"]["requires"]
+        self.assertIn("argon2-cffi==25.1.0", requires)
+        self.assertIn("cryptography==50.0.2", requires)
+
     def test_release_mode_disables_local_developer_settings_path(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             env = {
@@ -114,6 +169,20 @@ class ReleasePackagingTests(unittest.TestCase):
         self.assertIn("{ key = 'v', mods = 'SUPER', action = wezterm.action.SendKey({ key = 'v', mods = 'CTRL' }) }", config)
         self.assertIn("{ key = 'Insert', mods = 'SHIFT', action = wezterm.action.SendKey({ key = 'v', mods = 'CTRL' }) }", config)
 
+    def test_packaged_wezterm_config_forwards_numbered_summary_shortcuts(self) -> None:
+        config = WEZTERM_CONFIG.read_text(encoding="utf-8")
+        for digit in "123":
+            with self.subTest(digit=digit):
+                binding = re.search(
+                    rf"key = 'phys:{digit}', mods = 'SHIFT\|CTRL', action = wezterm\.action\.SendString\('([^']+)'\)",
+                    config,
+                )
+                self.assertIsNotNone(binding)
+                assert binding is not None
+                sequence = binding.group(1).encode("ascii").decode("unicode_escape")
+                [event] = XTermParser().feed(sequence)
+                self.assertEqual(event.key, f"ctrl+shift+{digit}")
+
     def test_dev_launcher_checks_all_provider_sdk_dependencies(self) -> None:
         requirements = TEXTUAL_REQUIREMENTS.read_text(encoding="utf-8")
         launcher = TEXTUAL_LAUNCHER.read_text(encoding="utf-8")
@@ -122,9 +191,13 @@ class ReleasePackagingTests(unittest.TestCase):
             ("openai", "import openai"),
             ("anthropic", "import anthropic"),
             ("google-genai", "from google import genai"),
+            ("sqlite-vec", "import sqlite_vec"),
         ):
             self.assertIn(package, requirements)
             self.assertIn(import_line, launcher)
+
+    def test_dev_launcher_does_not_reset_project_content(self) -> None:
+        self.assertNotIn("--reset-demo-project", TEXTUAL_LAUNCHER.read_text(encoding="utf-8"))
 
     def test_prompt_manifest_matches_packaged_writer_prompt(self) -> None:
         identity = load_prompt_manifest(DEFAULT_SYSTEM_PROMPT_MANIFEST_PATH)
@@ -166,7 +239,21 @@ class ReleasePackagingTests(unittest.TestCase):
         export_public_source.included_paths(manifest)
         self.assertTrue(export_public_source._is_denied(Path(".codex/shell/settings.json"), manifest))
         self.assertTrue(export_public_source._is_denied(Path("packet_garden/daemon.py"), manifest))
+        self.assertTrue(export_public_source._is_denied(Path("infra/gcp/main.tf"), manifest))
         self.assertFalse(export_public_source._is_denied(Path("client-textual/src/exegesis_textual/app/main.py"), manifest))
+
+    def test_release_build_exports_public_source_once_and_verifies_that_export(self) -> None:
+        script = (ROOT / "scripts" / "release" / "build_macos_developer_preview.sh").read_text(encoding="utf-8")
+        exports = [line for line in script.splitlines() if "scripts/release/export_public_source.py" in line]
+        self.assertEqual(len(exports), 1, exports)
+        self.assertIn("--no-zip", exports[0])
+        verifies = [
+            index
+            for index, line in enumerate(script.splitlines())
+            if "scripts/release/verify_public_source.py" in line and "--manifest-only" not in line
+        ]
+        export_index = script.splitlines().index(exports[0])
+        self.assertTrue(any(index > export_index for index in verifies), verifies)
 
     def test_iconset_has_required_sources(self) -> None:
         build_app_icon = _load_release_script("build_app_icon.py")
@@ -189,6 +276,11 @@ class ReleasePackagingTests(unittest.TestCase):
                             "CFBundleDisplayName": "WezTerm",
                             "CFBundleIdentifier": "com.github.wez.wezterm",
                             "CFBundleIconFile": "terminal",
+                            "CFBundleShortVersionString": "0.1.0.dev3" if plist_path == top else "20240203-110809-5046fc22",
+                            "CFBundleVersion": "1" if plist_path == top else "20240203",
+                            "NSServices": [{"NSMenuItem": {"default": "New WezTerm Tab Here"}}],
+                            "CFBundleDocumentTypes": [{"CFBundleTypeName": "Terminal Shell Script"}],
+                            "NSAppleEventsUsageDescription": "WezTerm may require permission.",
                         },
                         handle,
                     )
@@ -199,6 +291,39 @@ class ReleasePackagingTests(unittest.TestCase):
             self.assertEqual(payload["CFBundleName"], "Exegesis")
             self.assertEqual(payload["CFBundleDisplayName"], "Exegesis")
             self.assertEqual(payload["CFBundleIdentifier"], "studio.exegesis.developer")
+            self.assertNotIn("NSServices", payload)
+            nested_payload = patcher.read_plist(nested)
+            self.assertEqual(nested_payload["CFBundleShortVersionString"], "0.1.0.dev3")
+            self.assertEqual(nested_payload["CFBundleVersion"], "1")
+            self.assertNotIn("NSServices", nested_payload)
+            self.assertNotIn("CFBundleDocumentTypes", nested_payload)
+            self.assertNotIn("NSAppleEventsUsageDescription", nested_payload)
+
+    def test_packaged_gui_replaces_only_the_bundle_copy_and_carries_notices(self) -> None:
+        patcher = _load_release_script("patch_macos_app_identity.py")
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            app = root / "Exegesis.app"
+            vendor = root / "vendor" / "WezTerm.app"
+            old_gui = vendor / "Contents/MacOS/wezterm-gui"
+            old_gui.parent.mkdir(parents=True)
+            old_gui.write_bytes(b"upstream")
+            source = root / "source"
+            gui = source / "target/release/wezterm-gui"
+            gui.parent.mkdir(parents=True)
+            gui.write_bytes(b"patched")
+            (source / "assets/fonts").mkdir(parents=True)
+            (source / "LICENSE.md").write_text("upstream license")
+            (source / "assets/fonts/LICENSE_OFL.txt").write_text("font license")
+            (source / "assets/fonts/LICENSE_POWERLINE_EXTRA.txt").write_text("Powerline license")
+            nested = patcher.copy_wezterm_runtime(app, vendor)
+            patcher.install_packaged_gui(app, gui)
+            self.assertEqual(old_gui.read_bytes(), b"upstream")
+            self.assertEqual((nested / "Contents/MacOS/wezterm-gui").read_bytes(), b"patched")
+            self.assertTrue(os.access(nested / "Contents/MacOS/wezterm-gui", os.X_OK))
+            notices = app / "Contents/Resources/native-licenses"
+            self.assertEqual((notices / "WezTerm.txt").read_text(), "upstream license")
+            self.assertEqual((notices / "WezTerm-bundled-fonts-OFL.txt").read_text(), "font license")
 
     def test_release_readiness_audit_passes_for_tracked_release_inputs(self) -> None:
         audit = _load_release_script("audit_release_readiness.py")

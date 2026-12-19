@@ -9,7 +9,7 @@ app_main = importlib.import_module("exegesis_textual.app.main")
 
 class TextualAppMainTests(unittest.TestCase):
     def test_restart_result_returns_launcher_restart_code(self) -> None:
-        with patch.object(app_main, "QualShellApp") as app_cls:
+        with patch.object(app_main, "QualShellApp") as app_cls, patch.object(app_main, "is_local_developer_mode", return_value=True):
             app_cls.return_value.run.return_value = "restart"
 
             self.assertEqual(app_main.main([]), 75)

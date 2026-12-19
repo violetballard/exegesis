@@ -1,9 +1,34 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
 from exegesis_shared.types.object_types import OBJECT_TYPES
+
+# Payload keys that, when present, must hold a non-empty normalized string.
+# Checked in this order, so the first offending key is the one reported.
+_NORMALIZED_STRING_PAYLOAD_FIELDS: tuple[str, ...] = (
+    "query",
+    "reason",
+    "action_id",
+    "title",
+    "description",
+    "path",
+    "filepath",
+    "file_path",
+    "message",
+    "role",
+    "option",
+    "value",
+    "source_ref",
+    "patch_outcome",
+    "resolved_as",
+    "control",
+    "run_id",
+    "session_id",
+    "client_name",
+)
 
 
 @dataclass(frozen=True)
@@ -30,7 +55,6 @@ class Selection:
             raise ValueError("Selection.source_pane must be normalized")
         if not isinstance(self.payload, dict):
             raise ValueError("Selection.payload must be a dict")
-        from copy import deepcopy
         object.__setattr__(self, "payload", deepcopy(self.payload))
         for key in self.payload:
             if not isinstance(key, str):
@@ -39,42 +63,7 @@ class Selection:
                 raise ValueError("Selection.payload keys must be non-empty strings")
             if key != key.strip():
                 raise ValueError("Selection.payload keys must be normalized")
-        if "query" in self.payload:
-            val = self.payload["query"]
-            if not isinstance(val, str) or not val.strip():
-                raise ValueError("Selection.payload query must be a non-empty string")
-            if val != val.strip():
-                raise ValueError("Selection.payload query must be normalized")
-        if "reason" in self.payload:
-            val = self.payload["reason"]
-            if not isinstance(val, str) or not val.strip():
-                raise ValueError("Selection.payload reason must be a non-empty string")
-            if val != val.strip():
-                raise ValueError("Selection.payload reason must be normalized")
-        if "action_id" in self.payload:
-            val = self.payload["action_id"]
-            if not isinstance(val, str) or not val.strip():
-                raise ValueError("Selection.payload action_id must be a non-empty string")
-            if val != val.strip():
-                raise ValueError("Selection.payload action_id must be normalized")
-        for field_name in (
-            "title",
-            "description",
-            "path",
-            "filepath",
-            "file_path",
-            "message",
-            "role",
-            "option",
-            "value",
-            "source_ref",
-            "patch_outcome",
-            "resolved_as",
-            "control",
-            "run_id",
-            "session_id",
-            "client_name",
-        ):
+        for field_name in _NORMALIZED_STRING_PAYLOAD_FIELDS:
             if field_name in self.payload:
                 val = self.payload[field_name]
                 if not isinstance(val, str) or not val.strip():
@@ -88,7 +77,6 @@ class Selection:
 
     def as_dict(self) -> dict[str, Any]:
         """Return the dictionary representation of this selection."""
-        from copy import deepcopy
         return {
             "type": self.type,
             "id": self.id,
